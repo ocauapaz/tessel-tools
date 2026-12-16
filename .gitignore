@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+studio-plugin/out/
+studio-plugin/include/
+studio-plugin/TesselRuntime.luau
+studio-plugin/TesselRuntime.modules.json
+studio-plugin/*.rbxmx
+.vscode/
+.idea/

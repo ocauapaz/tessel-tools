@@ -1,0 +1,3 @@
+# Tessel keeps Roqer's LF line ends: its tests read source files and match "\n". A checkout
+# with core.autocrlf=true (as on most Windows CI) would make every file here CRLF without this rule.
+* text=auto eol=lf

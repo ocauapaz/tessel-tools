@@ -1,0 +1,52 @@
+{
+  "name": "@tessel/mcp",
+  "version": "3.0.3",
+  "description": "MCP server for testing, debugging, and controlling Roblox Studio from AI coding tools",
+  "main": "dist/index.js",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "robloxstudio-mcp": "dist/index.js",
+    "tessel-tools": "dist/tessel-tools.js"
+  },
+  "files": [
+    "dist/**/*",
+    "studio-plugin/TesselRuntime.luau",
+    "NOTICE.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "prepack": "node ../../scripts/prepack.mjs",
+    "postpack": "node ../../scripts/postpack.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "roblox",
+    "studio",
+    "ai",
+    "model-context-protocol",
+    "game-development"
+  ],
+  "author": "S4US",
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ocauapaz/tessel-tools.git",
+    "directory": "packages/robloxstudio-mcp"
+  },
+  "homepage": "https://github.com/ocauapaz/tessel-tools#readme",
+  "dependencies": {
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "express": "^4.18.2",
+    "node-fetch": "^3.3.2",
+    "proper-lockfile": "^4.1.2",
+    "ws": "^8.14.2"
+  },
+  "devDependencies": {
+    "@tessel/mcp-core": "*"
+  }
+}

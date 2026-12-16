@@ -1,0 +1,43 @@
+{
+  "name": "tessel-tools",
+  "version": "3.0.3",
+  "private": true,
+  "description": "MCP server with Roblox Studio tools and code tools (read, search, map, edit, write, git, shell) for AI coding agents.",
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ocauapaz/tessel-tools.git"
+  },
+  "homepage": "https://github.com/ocauapaz/tessel-tools#readme",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/core && npm run build -w packages/robloxstudio-mcp",
+    "compile:plugin": "node scripts/compile-plugin.mjs",
+    "build:runtime": "npm run compile:plugin && node scripts/build-runtime.mjs",
+    "build:all": "npm run build && npm run build:runtime",
+    "start": "node packages/robloxstudio-mcp/dist/tessel-tools.js",
+    "lint": "oxlint packages/core/src packages/robloxstudio-mcp/src",
+    "typecheck": "tsgo --noEmit -p packages/core/tsconfig.json",
+    "test": "npm test -w packages/core && node --test scripts/fetch-libmp.test.mjs scripts/build-runtime.test.mjs"
+  },
+  "devDependencies": {
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "esbuild": "0.27.2",
+    "oxlint": "^1.89.0",
+    "proper-lockfile": "^4.1.2",
+    "tsup": "^8.0.0",
+    "tsx": "^4.6.0",
+    "typescript": "^5.3.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0"
+  }
+}
