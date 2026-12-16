@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -29,6 +29,14 @@ describe('code tools', () => {
   test('offers the file, git and shell tools, and leaves the shell out on request', () => {
     expect(tools.definitions.map((definition) => definition.name)).toEqual(['read_file', 'search_code', 'code_map', 'edit_file', 'write_file', 'git', 'shell']);
     expect(createCodeTools({ root, shell: false }).definitions.map((definition) => definition.name)).not.toContain('shell');
+  });
+
+  // A root given by its Windows short name (RUNNER~1), as the temp folder of a CI runner often is.
+  (process.platform === 'win32' ? test : test.skip)('a root given by its short name still reaches its files', async () => {
+    const short = spawnSync('cmd', ['/d', '/s', '/c', `"for %I in ("${root}") do @echo %~sI"`], { encoding: 'utf8', windowsVerbatimArguments: true }).stdout.trim();
+    expect(short).not.toBe('');
+    const result = await createCodeTools({ root: short }).call('read_file', { path: 'src/Shop.luau', line_count: 1 });
+    expect(answer(result)).toBe('src/Shop.luau: lines 1-1 of 7\n1\tlocal Shop = {}');
   });
 
   test('read_file numbers the lines of a range', async () => {

@@ -14,7 +14,7 @@ let dir: string;
 let file: string;
 let lockPath: string;
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel owner test '));
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tessel owner test ')));
   jest.spyOn(os, 'homedir').mockReturnValue(path.join(dir, 'private-home'));
   stubWindowsProcessObserver();
   file = path.join(dir, 'Main.luau');

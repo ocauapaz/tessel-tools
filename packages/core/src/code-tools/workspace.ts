@@ -60,7 +60,9 @@ export function runGit(cwd: string, args: readonly string[], signal?: AbortSigna
 }
 
 export function createWorkspace(rootFolder: string): Workspace {
-  const root = realpathSync(path.resolve(rootFolder));
+  // The native real path, as fs.promises.realpath gives below: the JavaScript one keeps
+  // a Windows short name (RUNNER~1), and every path would then look like it leaves the root.
+  const root = realpathSync.native(path.resolve(rootFolder));
   return {
     root,
     async resolve(relative) {

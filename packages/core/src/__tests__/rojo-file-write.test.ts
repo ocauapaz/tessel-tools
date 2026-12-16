@@ -14,7 +14,7 @@ import { waitForAll, waitForStudio } from '../rojo/sync-wait.js';
 
 let dir: string;
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel write '));
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tessel write ')));
   jest.spyOn(os, 'homedir').mockReturnValue(path.join(dir, 'private-home'));
   stubWindowsProcessObserver();
 });
