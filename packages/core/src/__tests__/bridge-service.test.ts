@@ -10,7 +10,7 @@ class MirroredBridgeService extends BridgeService {
   }
 }
 
-function register(b: BridgeService, opts: { pluginSessionId: string; physicalSessionId?: string; instanceId: string; role: string; placeId?: number; placeName?: string }) {
+function register(b: BridgeService, opts: { pluginSessionId: string; physicalSessionId?: string; instanceId: string; role: string; placeId?: number; placeName?: string; headless?: boolean }) {
   const res = b.registerInstance({
     pluginSessionId: opts.pluginSessionId,
     physicalSessionId: opts.physicalSessionId ?? opts.pluginSessionId,
@@ -20,6 +20,7 @@ function register(b: BridgeService, opts: { pluginSessionId: string; physicalSes
     placeName: opts.placeName ?? '',
     dataModelName: opts.placeName ?? '',
     isRunning: false,
+    ...(opts.headless === true ? { headless: true } : {}),
   });
   if (!res.ok) throw new Error(`registerInstance failed: ${res.error.code}`);
   return res;
@@ -287,6 +288,30 @@ describe('BridgeService', () => {
       if (!resolved.ok || resolved.mode !== 'single') throw new Error('expected single');
       expect(resolved.targetInstanceId).toBe('place:12345');
       expect(resolved.targetRole).toBe('edit');
+    });
+
+    test('keeps a headless Studio of a published place apart from the Studio with a window on it', () => {
+      register(bridge, { pluginSessionId: 'window', instanceId: 'place:7', role: 'edit', placeId: 7 });
+      const headless = register(bridge, { pluginSessionId: 'headless', instanceId: 'headless:7', role: 'edit', placeId: 7, headless: true });
+      expect(headless.instanceId).toBe('headless:7');
+      register(bridge, { pluginSessionId: 'headless-server', instanceId: 'headless:7', role: 'server', placeId: 7, headless: true });
+
+      const single = (instanceId: string, target: string) => {
+        const resolved = bridge.resolveTarget({ instance_id: instanceId, target });
+        if (!resolved.ok || resolved.mode !== 'single') throw new Error(`expected single for ${instanceId}/${target}`);
+        return resolved.targetInstanceId;
+      };
+      expect(single('place:7', 'edit')).toBe('place:7');
+      expect(single('headless:7', 'edit')).toBe('headless:7');
+      expect(single('headless:7', 'server')).toBe('headless:7');
+      // The place's id never reaches the headless Studio's test, nor its id the Studio with a window.
+      expect(bridge.resolveTarget({ instance_id: 'place:7', target: 'server' }).ok).toBe(false);
+      expect(bridge.getEquivalentInstanceIds('place:7')).not.toContain('headless:7');
+      expect(bridge.getEquivalentInstanceIds('headless:7')).not.toContain('place:7');
+
+      // With the window gone, a call at the place is not sent to the headless Studio of that place.
+      bridge.unregisterInstance('window');
+      expect(bridge.resolveTarget({ instance_id: 'place:7', target: 'edit' }).ok).toBe(false);
     });
 
     test('metadata updates migrate stale anon edit to the published place id', () => {

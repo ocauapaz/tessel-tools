@@ -438,6 +438,8 @@ const COLOR_SEQUENCE_FORMAT = "[r, g, b] from 0 to 1, or keypoints [{time, value
 const NUMBER_SEQUENCE_FORMAT = "a number, or keypoints [{time, value, envelope?}, ...] from time 0 to 1";
 const NUMBER_RANGE_FORMAT = "a number, or [min, max]";
 const UDIM_FORMAT = "[scale, offset] or {Scale, Offset}";
+const RECT_FORMAT = "[minX, minY, maxX, maxY] or {min: [x, y], max: [x, y]}";
+const FONT_FORMAT = "a name (an Enum.Font item, a family such as \"GothamSSm\", or its rbxasset path), or {Family, Weight?, Style?} with the names of Enum.FontWeight and Enum.FontStyle";
 const PHYSICAL_PROPERTIES_FORMAT = "[density, friction, elasticity] with optional frictionWeight and elasticityWeight after them, or {Density, Friction, Elasticity, FrictionWeight?, ElasticityWeight?}";
 
 function isNumberList(value: unknown, size: number): value is number[] {
@@ -545,6 +547,33 @@ function udimFrom(value: unknown): UDim {
 	error(`UDim is ${UDIM_FORMAT}`, 0);
 }
 
+/** A Rect (ImageLabel.SliceCenter) from its four numbers or its two corners. */
+function rectFrom(value: unknown): Rect {
+	if (isNumberList(value, 4)) return new Rect(value[0], value[1], value[2], value[3]);
+	if (typeIs(value, "table")) {
+		const { min, max } = value as Record<string, unknown>;
+		if (isNumberList(min, 2) && isNumberList(max, 2)) return new Rect(min[0], min[1], max[0], max[1]);
+	}
+	error(`Rect is ${RECT_FORMAT}`, 0);
+}
+
+/** A FontFace. Its family is a file of the engine by name, or any asset by path; an Enum.Font item's name works too. */
+function fontFrom(value: unknown): Font {
+	if (typeIs(value, "string")) {
+		const [known, item] = pcall(() => (Enum.Font as unknown as Record<string, Enum.Font>)[value]);
+		return known && item !== undefined ? Font.fromEnum(item) : fontFrom({ Family: value });
+	}
+	if (typeIs(value, "table")) {
+		const { Family, Weight = "Regular", Style = "Normal" } = value as Record<string, unknown>;
+		if (typeIs(Family, "string") && typeIs(Weight, "string") && typeIs(Style, "string")) {
+			const weight = (Enum.FontWeight as unknown as Record<string, Enum.FontWeight>)[Weight];
+			const style = (Enum.FontStyle as unknown as Record<string, Enum.FontStyle>)[Style];
+			return string.find(Family, "://", 1, true)[0] !== undefined ? new Font(Family, weight, style) : Font.fromName(Family, weight, style);
+		}
+	}
+	error(`Font is ${FONT_FORMAT}`, 0);
+}
+
 /**
  * A part's CustomPhysicalProperties. An unset one reads as nil, so it is known by the property's name and not by
  * its current value. Two recorded runs stopped a large build to find out how to pass one.
@@ -584,6 +613,8 @@ const TYPED_CONVERTERS: Record<string, (value: unknown) => unknown> = {
 	NumberSequence: numberSequenceFrom,
 	NumberRange: numberRangeFrom,
 	UDim: udimFrom,
+	Rect: rectFrom,
+	Font: fontFrom,
 };
 
 function convertPropertyValue(instance: Instance, propertyName: string, propertyValue: unknown): unknown {
@@ -593,11 +624,9 @@ function convertPropertyValue(instance: Instance, propertyName: string, property
 
 	if (propertyName === "CustomPhysicalProperties" && typeIs(propertyValue, "table")) return physicalPropertiesFrom(propertyValue);
 
-	if (typeIs(propertyValue, "table") || typeIs(propertyValue, "number")) {
-		const [readable, current] = pcall(() => inst[propertyName]);
-		const converter = readable ? TYPED_CONVERTERS[typeOf(current)] : undefined;
-		if (converter !== undefined) return converter(propertyValue);
-	}
+	const [readable, current] = pcall(() => inst[propertyName]);
+	const converter = readable ? TYPED_CONVERTERS[typeOf(current)] : undefined;
+	if (converter !== undefined) return converter(propertyValue);
 
 	if (typeIs(propertyValue, "table")) {
 		const arr = propertyValue as unknown[];

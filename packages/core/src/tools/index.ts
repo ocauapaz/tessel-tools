@@ -15,8 +15,10 @@ import {
 import { createTtlCache } from '../ttl-cache.js';
 import { RobloxCookieClient } from '../roblox-cookie-client.js';
 import {
+  isHeadlessLaunch,
   parseStudioWorkingDirectory,
   StudioInstanceManager,
+  type ManagedStudioCloseResult,
   type ManagedStudioInstance,
   type StudioLaunchSource,
 } from '../studio-instance-manager.js';
@@ -330,6 +332,19 @@ function sleep(ms: number): Promise<void> {
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** A headless Studio's save and close of its place, both of which Studio answers before the process exits. */
+const HEADLESS_CLOSE_TIMEOUT_MS = 100_000;
+const HEADLESS_SESSION_TIMEOUT_MS = 15_000;
+/** What a headless Studio's save answered before its place closed: `saved` in the close's answer. */
+const savedByClose = (result: ManagedStudioCloseResult): { saved?: string } =>
+  result.status === 'closed' && result.saved !== undefined && result.saved !== '' ? { saved: result.saved } : {};
+const NOT_HEADLESS_STUDIO =
+  'No headless Studio session connected. Headless is an early access feature of Roblox Studio (the ZHeadlessDaemon channel, ' +
+  'build 0.752.400.7521754 or later): a Studio on another channel ignores --headless and opens a window with no place. ' +
+  'A Studio that exited at once may have handed over to Roblox\'s installer for an update: the installer then opens ' +
+  'the updated Studio with a window and no place, a process Tessel did not start and does not stop. ' +
+  'Tessel stopped the Studio it launched, if it still ran.';
 
 /** How long a timed-out playtest start waits for the edit plugin to say why. */
 const RUNTIME_PEER_REPORT_TIMEOUT_MS = 5000;
@@ -1212,10 +1227,21 @@ export class RobloxStudioTools {
    * `anon:` id before publishing keeps its link once it is reached as
    * `place:<id>` (or vice versa).
    */
+  /**
+   * Whether a place is open in a headless Studio. A headless Studio loads no plugin, so no Rojo plugin
+   * delivers a file write into it: it never has a Rojo link, script edits go into Studio directly, and the
+   * desktop app keeps the project's files in step with it (`apps/desktop/runtime/headless-sync.ts`).
+   */
+  private _isHeadless(resolved: string): boolean {
+    const owner = this._captureStudioOwner(resolved);
+    return this.bridge.getInstances().some((instance) => instance.instanceId === resolved && instance.headless === true
+      && (owner === undefined || instance.physicalSessionId === owner.physicalSessionId));
+  }
+
   private _rojoLinkFor(instance_id?: string): ProjectLink | undefined {
     if (!this.rojo.hasLinks()) return undefined;
     const resolved = this._resolveInstanceId(instance_id);
-    if (resolved === undefined) return undefined;
+    if (resolved === undefined || this._isHeadless(resolved)) return undefined;
     const owner = this._captureStudioOwner(resolved);
     if (owner) {
       for (const link of this.rojo.getLinks()) if (link.studioOwner?.physicalSessionId === owner.physicalSessionId) {
@@ -1296,7 +1322,7 @@ export class RobloxStudioTools {
     if (existing) return existing;
     if (!this._rojoDefaultPending) return undefined;
     const resolved = this._resolveInstanceId(instance_id);
-    if (resolved === undefined) return undefined;
+    if (resolved === undefined || this._isHeadless(resolved)) return undefined;
     this.rojoDefaultLinkAttempted = true;
     this.rojoScope.linking = true;
     try {
@@ -1326,6 +1352,11 @@ export class RobloxStudioTools {
     this.openCloudClient = new OpenCloudClient();
     this.cookieClient = new RobloxCookieClient();
     this.instanceManager = new StudioInstanceManager();
+    this.instanceManager.headlessPlaceCloser = async (instanceId) => {
+      const answer = await this.client.request('/api/close-headless-place', {}, instanceId, 'edit', HEADLESS_CLOSE_TIMEOUT_MS) as { error?: unknown; saved?: unknown };
+      if (typeof answer?.error === 'string') throw new Error(answer.error);
+      return typeof answer?.saved === 'string' ? answer.saved : '';
+    };
     if (bridge instanceof ProxyBridgeService) {
       this.rojoPrimaryClient = new RojoPrimaryClient(bridge, options.rojoClientState ?? new RojoProxyState(options.rojoProject));
       bridge.setRojoStartPreparation((endpoint) => this.rojoPrimaryClient!.prepareStart(endpoint));
@@ -2073,13 +2104,17 @@ export class RobloxStudioTools {
   }
 
 
-  async getProjectStructure(path?: string, maxDepth?: number, scriptsOnly?: boolean, instance_id?: string, instanceRef?: string) {
+  async getProjectStructure(path?: string, maxDepth?: number, scriptsOnly?: boolean, instance_id?: string, instanceRef?: string, properties?: boolean, target?: string) {
+    if (properties === true && instanceRef === undefined && (path === undefined || path === '' || path === 'game')) {
+      throw new Error('properties reads one subtree: pass its path, such as game.StarterGui.Shop.');
+    }
     const response = await this._callSingle('/api/project-structure', {
       path,
       maxDepth,
       scriptsOnly,
       instanceRef,
-    }, undefined, instance_id);
+      ...(properties === true ? { properties } : {}),
+    }, target, instance_id);
     return {
       content: [
         {
@@ -4450,18 +4485,31 @@ export class RobloxStudioTools {
     return `${instance.instanceId}:${instance.role}:${instance.connectedAt}`;
   }
 
+  /**
+   * Whether a launch of the latest version of a published place would open it twice: any Studio of that place, with
+   * a window or headless (connected, or a launch still open). A headless launch counts a Studio with a window too: in
+   * a Team Create place, a second session of the same account closes the place in the first one ("you have joined a
+   * game from another device"), so it would take the user's place away from them. Tested live on 2026-12-20.
+   * A record whose process `list()` just found not running does not count: the record closes only at a second miss,
+   * and after a bridge restart nothing watches a Studio the old bridge launched, so a window closed an hour ago made
+   * this check refuse the first launch of 2026-12-21 (one miss) and pass the next (two). No Studio of that record
+   * runs, and a running Studio of the place that is not that process is in the bridge check above once it connects.
+   */
   private async _isLatestPublishedPlaceOpen(placeId: number): Promise<boolean> {
     const publishedInstanceId = `place:${placeId}`;
     return this.bridge.getPublicInstances().some((instance) =>
       instance.placeId === placeId || instance.instanceId === publishedInstanceId,
     ) || (await this.instanceManager.list()).some((record) =>
       record.closedAt === undefined &&
+      record.processObservationStatus !== 'not_running' &&
       record.source === 'published_place' &&
       record.placeId === placeId,
     );
   }
 
   private _matchesManagedLaunch(record: ManagedStudioInstance, instance: PublicPluginInstance): boolean {
+    // A headless Studio names its place "Game", not the file: `_launchedSession` asks the session itself.
+    if (isHeadlessLaunch(record)) return true;
     if (record.source === 'published_place') {
       return record.placeId !== undefined && instance.placeId === record.placeId;
     }
@@ -4481,7 +4529,7 @@ export class RobloxStudioTools {
       .filter((record) => instance.connectedAt >= record.launchedAt - 1000)
       .filter((record) => this._matchesManagedLaunch(record, instance))
       .sort((a, b) => a.launchedAt - b.launchedAt)[0];
-    if (candidate) await instanceManager.attachInstanceId(candidate, instance.instanceId);
+    if (candidate && await this._launchedSession(candidate, instance)) await instanceManager.attachInstanceId(candidate, instance.instanceId);
   }
 
   private _deriveUniverseId(placeId: number): Promise<number> {
@@ -4519,10 +4567,27 @@ export class RobloxStudioTools {
         .filter((instance) => this._matchesManagedLaunch(record, instance))
         .sort((a, b) => b.connectedAt - a.connectedAt);
 
-      if (candidates[0]) return candidates[0];
+      for (const candidate of candidates) {
+        if (await this._launchedSession(record, candidate)) return candidate;
+      }
       await this._peersChanged(500);
     }
     return undefined;
+  }
+
+  /**
+   * Whether a connected Edit session is the one this launch started. A headless launch takes only a session
+   * that Studio itself reports as headless: a Studio that ignored `--headless` and opened a window is not it.
+   */
+  private async _launchedSession(record: ManagedStudioInstance, instance: PublicPluginInstance): Promise<boolean> {
+    if (!isHeadlessLaunch(record)) return true;
+    try {
+      const answer = await this.client.request('/api/headless-session', {}, instance.instanceId, 'edit', HEADLESS_SESSION_TIMEOUT_MS) as { headless?: unknown };
+      return answer?.headless === true;
+    } catch {
+      // A session that does not answer is not proven headless; the launch keeps looking and its timeout reports it.
+      return false;
+    }
   }
 
   private _managedStatus(record: ManagedStudioInstance): Record<string, unknown> {
@@ -4555,6 +4620,7 @@ export class RobloxStudioTools {
       last_process_observation_error: record.lastProcessObservationError,
       consecutive_confirmed_misses: record.consecutiveConfirmedMisses ?? 0,
       source: record.source,
+      ...(isHeadlessLaunch(record) ? { headless: true } : {}),
       local_place_file: record.localPlaceFile,
       studio_working_directory: record.studioWorkingDirectory,
       place_id: record.placeId,
@@ -4597,6 +4663,9 @@ export class RobloxStudioTools {
         let unlinked = false;
         for (const id of equivalents) unlinked = this.rojo.unlink(id) || unlinked;
         return this._textResult({ unlinked, instance_id: instanceId });
+      }
+      if (this._isHeadless(instanceId)) {
+        return this._textResult({ error: 'This place is open in a headless Studio, which loads no Rojo plugin, so nothing was linked. Change its scripts with the script tools. In the Tessel app the project\'s files and these scripts follow each other: edit either side.', errorCode: 'rojo_link_invalid' });
       }
       if (typeof request.project !== 'string' || request.project.length === 0) {
         return this._textResult({ error: 'link_project needs project, the path to the place\'s *.project.json.', errorCode: 'rojo_link_invalid' });
@@ -4736,6 +4805,7 @@ export class RobloxStudioTools {
           return this._textResult({
             ...(closedRecord ? this._managedStatus(closedRecord) : { instance_id }),
             close_status: managedClose.status,
+            ...savedByClose(managedClose),
             message: managedClose.status === 'already_closed'
               ? 'Studio instance was already closed.'
               : 'Studio instance closed.',
@@ -4779,7 +4849,8 @@ export class RobloxStudioTools {
         record = active[0];
       }
 
-      if (record.instanceId) await this.bridge.unregisterInstanceIdEverywhere(record.instanceId);
+      // A headless Studio is asked to save and close its place first, which needs its session.
+      if (record.instanceId && !isHeadlessLaunch(record)) await this.bridge.unregisterInstanceIdEverywhere(record.instanceId);
       const closeResult = await this.instanceManager.close(record);
       if (record.instanceId) {
         await sleep(500);
@@ -4788,6 +4859,7 @@ export class RobloxStudioTools {
       return this._textResult({
         ...this._managedStatus(record),
         close_status: closeResult.status,
+        ...savedByClose(closeResult),
         message: closeResult.status === 'already_closed'
           ? 'Studio instance was already closed.'
           : 'Studio instance closed.',
@@ -4822,6 +4894,16 @@ export class RobloxStudioTools {
       throw new Error('manage_instance does not take process_environment. Studio inherits the MCP server\'s environment; set variables where the server runs.');
     }
     const studioWorkingDirectory = parseStudioWorkingDirectory(request.studio_working_directory);
+    if (request.headless !== undefined && typeof request.headless !== 'boolean') {
+      throw new Error('headless must be a boolean when provided.');
+    }
+    const headless = request.headless === true;
+    if (headless && launchSource === 'place_revision') {
+      throw new Error('A headless launch opens a place file or a published place: use source="local_file" with local_place_file, source="published_place" with place_id, or source="baseplate". A place revision is not opened headless.');
+    }
+    if (headless && request.require_process_identity === true) {
+      throw new Error('headless and require_process_identity do not go together: a headless launch waits for its own session.');
+    }
 
     if (launchSource === 'published_place' && placeId !== undefined && await this._isLatestPublishedPlaceOpen(placeId)) {
       return this._textResult({
@@ -4850,6 +4932,7 @@ export class RobloxStudioTools {
       connectionTimeoutMs: timeoutMs,
       studioWorkingDirectory,
       ...(requireProcessIdentity ? { requireProcessIdentity: true } : {}),
+      ...(headless ? { headless: true } : {}),
     });
 
     if (!waitForConnection) {
@@ -4874,15 +4957,18 @@ export class RobloxStudioTools {
       return this._textResult({
         ...this._managedStatus(record),
         error: record.failureReason ?? 'Studio launched, but the MCP plugin did not connect before timeout.',
+        ...(headless ? { headless_hint: NOT_HEADLESS_STUDIO } : {}),
       });
     }
 
     await this.instanceManager.attachInstanceId(record, connected.instanceId);
     return this._textResult({
       ...this._managedStatus(record),
-      message: launchSource === 'place_revision'
-        ? `Studio opened place revision ${placeVersion}.`
-        : 'Studio opened.',
+      message: headless
+        ? 'Studio opened headless: it has no window. Pass this instance_id to reach it. Close it with manage_instance action=close, which saves the place (its file, or an unpublished version on Roblox: it never publishes) and closes Studio.'
+        : launchSource === 'place_revision'
+          ? `Studio opened place revision ${placeVersion}.`
+          : 'Studio opened.',
     });
   }
 

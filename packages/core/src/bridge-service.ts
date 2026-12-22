@@ -18,7 +18,9 @@ export interface PluginInstance {
   // User-facing routing key: identifies the place file.
   // Format: "place:${PlaceId}" for published places, "anon:${uuid}" for
   // unpublished places (where the UUID lives on ServerStorage's
-  // __TesselPlaceId attribute and travels with the .rbxl).
+  // __TesselPlaceId attribute and travels with the .rbxl), and
+  // "headless:${PlaceId}" for a headless Studio of a published place, which
+  // is never the same instance as a Studio with a window on that place.
   instanceId: string;
   role: string;
   placeId: number;
@@ -30,6 +32,8 @@ export interface PluginInstance {
   serverVersion: string;
   lastActivity: number;
   connectedAt: number;
+  /** A Studio with no window (Studio's headless early access). */
+  headless?: boolean;
 }
 
 export type SettlementDisposition = 'accepted' | 'already_settled' | 'unknown';
@@ -107,6 +111,8 @@ export interface PublicPluginInstance {
   serverVersion: string;
   lastActivity: number;
   connectedAt: number;
+  /** Present, and true, only for a Studio with no window (Studio's headless early access). */
+  headless?: true;
 }
 
 export type InstanceRegisteredListener = (instance: PublicPluginInstance) => void;
@@ -133,6 +139,7 @@ export interface RegisterInstanceInput {
   pluginVersion?: string;
   pluginVariant?: string;
   serverVersion?: string;
+  headless?: boolean;
 }
 
 export type RegisterInstanceResult =
@@ -152,6 +159,7 @@ export function toPublic(inst: PluginInstance): PublicPluginInstance {
     serverVersion: inst.serverVersion,
     lastActivity: inst.lastActivity,
     connectedAt: inst.connectedAt,
+    ...(inst.headless === true ? { headless: true as const } : {}),
   };
 }
 
@@ -172,6 +180,11 @@ interface InstanceAlias {
 function publishedInstanceId(placeId: number | undefined): string | undefined {
   if (placeId === undefined || !Number.isFinite(placeId) || placeId <= 0) return undefined;
   return `place:${Math.trunc(placeId)}`;
+}
+
+/** The `place:<PlaceId>` key an instance shares with every Studio of its place; a headless Studio shares none. */
+function sharedPlaceKey(inst: Pick<PluginInstance, 'placeId' | 'headless'>): string | undefined {
+  return inst.headless === true ? undefined : publishedInstanceId(inst.placeId);
 }
 
 export class BridgeService implements StudioTransportQueue {
@@ -312,8 +325,8 @@ export class BridgeService implements StudioTransportQueue {
     return Array.from(physicalSessionIds);
   }
 
-  private canonicalInstanceId(instanceId: string, placeId?: number): string {
-    return publishedInstanceId(placeId) ?? instanceId;
+  private canonicalInstanceId(instanceId: string, placeId?: number, headless?: boolean): string {
+    return (headless === true ? undefined : publishedInstanceId(placeId)) ?? instanceId;
   }
 
   private rememberInstanceAlias(aliasInstanceId: string, targetInstanceId: string) {
@@ -362,7 +375,7 @@ export class BridgeService implements StudioTransportQueue {
   }
 
   private routingKeyForInstance(inst: PluginInstance): string {
-    return publishedInstanceId(inst.placeId) ?? inst.instanceId;
+    return sharedPlaceKey(inst) ?? inst.instanceId;
   }
 
   private matchingInstancesForInstanceId(instanceId: string): PluginInstance[] {
@@ -382,12 +395,13 @@ export class BridgeService implements StudioTransportQueue {
     const placeMatch = resolvedInstanceId.match(/^place:(\d+)$/) ?? instanceId.match(/^place:(\d+)$/);
     if (placeMatch) addPlaceId(Number(placeMatch[1]));
 
+    // A headless Studio is reached only by its own id: never through its place's.
     for (const inst of this.getInstances()) {
-      if (ids.has(inst.instanceId)) addPlaceId(inst.placeId);
+      if (ids.has(inst.instanceId) && inst.headless !== true) addPlaceId(inst.placeId);
     }
 
     return this.getInstances().filter(
-      (inst) => ids.has(inst.instanceId) || (inst.placeId > 0 && placeIds.has(Math.trunc(inst.placeId))),
+      (inst) => ids.has(inst.instanceId) || (inst.headless !== true && inst.placeId > 0 && placeIds.has(Math.trunc(inst.placeId))),
     );
   }
 
@@ -398,7 +412,7 @@ export class BridgeService implements StudioTransportQueue {
   registerInstance(input: RegisterInstanceInput): RegisterInstanceResult {
     const { pluginSessionId, role } = input;
     const rawInstanceId = input.instanceId;
-    const instanceId = this.canonicalInstanceId(rawInstanceId, input.placeId);
+    const instanceId = this.canonicalInstanceId(rawInstanceId, input.placeId, input.headless);
     const prior = this.instances.get(pluginSessionId);
     let assignedRole = role;
     const pluginVersion = input.pluginVersion ?? '';
@@ -463,6 +477,7 @@ export class BridgeService implements StudioTransportQueue {
       serverVersion,
       lastActivity: Date.now(),
       connectedAt: prior?.connectedAt ?? Date.now(),
+      ...(input.headless === true ? { headless: true } : {}),
     };
     this.instances.set(pluginSessionId, registered);
 
@@ -602,7 +617,7 @@ export class BridgeService implements StudioTransportQueue {
     if (metadata.placeName !== undefined) inst.placeName = metadata.placeName;
     if (metadata.dataModelName !== undefined) inst.dataModelName = metadata.dataModelName;
     if (metadata.isRunning !== undefined) inst.isRunning = metadata.isRunning;
-    const canonicalInstanceId = this.canonicalInstanceId(inst.instanceId, inst.placeId);
+    const canonicalInstanceId = this.canonicalInstanceId(inst.instanceId, inst.placeId, inst.headless);
     if (canonicalInstanceId !== inst.instanceId) {
       const duplicate = Array.from(this.instances.values()).find(
         (other) =>
@@ -647,13 +662,13 @@ export class BridgeService implements StudioTransportQueue {
     if (placeMatch) addPlaceId(Number(placeMatch[1]));
 
     for (const inst of this.getInstances()) {
-      if (ids.has(inst.instanceId)) {
+      if (ids.has(inst.instanceId) && inst.headless !== true) {
         addPlaceId(inst.placeId);
       }
     }
 
     for (const inst of this.getInstances()) {
-      if (inst.placeId > 0 && placeIds.has(Math.trunc(inst.placeId))) {
+      if (inst.headless !== true && inst.placeId > 0 && placeIds.has(Math.trunc(inst.placeId))) {
         ids.add(inst.instanceId);
       }
     }

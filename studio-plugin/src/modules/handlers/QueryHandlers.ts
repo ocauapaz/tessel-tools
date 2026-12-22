@@ -1,4 +1,5 @@
 import { placeDisplayName, publishedPlaceName } from "../PlaceName";
+import InstanceOutline from "../InstanceOutline";
 import Utils from "../Utils";
 
 const { getInstancePath, getInstanceByPath, getInstanceReference, resolveInstance, readScriptSource } = Utils;
@@ -272,6 +273,11 @@ function getInstanceProperties(requestData: Record<string, unknown>) {
 		}
 
 		properties.ChildCount = tostring(instance.GetChildren().size());
+
+		// The list above names the usual few; everything else the instance changed comes from the engine's reflection.
+		for (const [name, value] of pairs(InstanceOutline.changedProperties(instance, getInstancePath))) {
+			if (properties[name] === undefined) properties[name] = value;
+		}
 	});
 
 	if (success) {
@@ -280,6 +286,7 @@ function getInstanceProperties(requestData: Record<string, unknown>) {
 			instanceRef: getInstanceReference(instance),
 			className: instance.ClassName,
 			properties,
+			note: "A property that is not listed has its class default.",
 		};
 	} else {
 		return { error: `Failed to get properties: ${result}` };
@@ -400,6 +407,11 @@ function estimatedJsonChars(value: unknown): number {
 	return 4;
 }
 
+/** The outline's size is what bounds it, so its default depth reaches every level a place has. */
+const OUTLINE_DEPTH = 50;
+/** Under the 24,000 characters a model reads of one result, with room for the facts beside it. */
+const OUTLINE_CHARS = 22_000;
+
 function getProjectStructure(requestData: Record<string, unknown>) {
 	const pathOf = Utils.scanPaths();
 	const startPath = (requestData.path as string) ?? "";
@@ -407,7 +419,7 @@ function getProjectStructure(requestData: Record<string, unknown>) {
 	const maxDepth = (requestData.maxDepth as number) ?? 3;
 	const showScriptsOnly = (requestData.scriptsOnly as boolean) ?? false;
 
-	if (startPath === "" || startPath === "game") {
+	if (instanceRef === undefined && (startPath === "" || startPath === "game")) {
 		const services: Record<string, unknown>[] = [];
 		const mainServices = [
 			"Workspace", "ServerScriptService", "ServerStorage", "ReplicatedStorage",
@@ -440,6 +452,19 @@ function getProjectStructure(requestData: Record<string, unknown>) {
 	const startInstance = resolveInstance(startPath, instanceRef);
 	if (!startInstance) {
 		return { error: instanceRef ? `Instance reference is invalid or no longer live: ${instanceRef}` : `Path not found: ${startPath}` };
+	}
+
+	if (requestData.properties === true) {
+		return {
+			path: getInstancePath(startInstance),
+			instanceRef: getInstanceReference(startInstance),
+			className: startInstance.ClassName,
+			...InstanceOutline.outline(startInstance, (requestData.maxDepth as number) ?? OUTLINE_DEPTH, OUTLINE_CHARS, {
+				pathOf,
+				refOf: getInstanceReference,
+				linesOf: (source) => Utils.splitLines(readScriptSource(source))[0].size(),
+			}),
+		};
 	}
 
 	// Scripts often sit under containers that are not Folders: StarterPlayerScripts,

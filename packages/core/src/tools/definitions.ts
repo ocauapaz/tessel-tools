@@ -117,6 +117,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: 'boolean',
           description: 'Only scripts.'
         },
+        properties: {
+          type: 'boolean',
+          description: 'One line each, with changed properties.'
+        },
+        target: {
+          type: 'string',
+          description: 'edit (default), server or client-N.'
+        },
         instance_id: {
           type: 'string',
           description: 'Connected place ID; required with multiple places.'
@@ -935,6 +943,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         place_version: {
           type: 'number',
           description: 'Revision number; required for place_revision.'
+        },
+        headless: {
+          type: 'boolean',
+          description: 'Launch with no window (Studio headless early access): local_file, published_place or a scratch baseplate. Close saves, never publishes.'
         },
         require_process_identity: {
           type: 'boolean',
@@ -2034,7 +2046,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           description: 'Fields compose and must resolve one PlayerGui element.',
           properties: {
             ref: { type: 'string', description: 'Stable ref from the same live client.' },
-            path: { type: 'string', description: 'Exact canonical runtime path.' },
+            path: { type: 'string', description: 'Such as PlayerGui.Hud.Shop.' },
             name: { type: 'string', description: 'Exact Instance name.' },
             class: { type: 'string', description: 'Exact Roblox class name.' },
             role: {

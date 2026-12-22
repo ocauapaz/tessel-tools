@@ -178,14 +178,19 @@ describe('MCP v2 tool runtime', () => {
     // build_instances then added about 40: its 500-step limit and that a property takes an
     // instance as a path or $id. A recorded run learned each from a failed batch, and sent
     // up to 19,500 characters of program again.
-    expect(serialized.length).toBeLessThanOrEqual(53_312);
+    // A headless launch then added about 150 to manage_instance instead of a new tool: Studio's
+    // headless early access opens a place file with no window, and the close saves it.
+    // properties and target then added 145 to get_project_structure instead of a new tool: 207 calls of
+    // two weeks walked a tree in hand-written Luau, about 1,800 characters each, to read what it now answers.
+    expect(serialized.length).toBeLessThanOrEqual(53_492);
     expect(catalog.filter((tool) => tool.outputSchema)).toHaveLength(53);
     expect(catalog.every((tool) => tool.description.length <= 120)).toBe(true);
     // search_catalog is read-only, so the inspector offers it too.
     expect(inspectorCatalog).toHaveLength(26);
     // search_catalog took the inspector past 20,000, to 20,577: its 15 item
     // kinds are what lets a search ask for hair or a jacket at all.
-    expect(JSON.stringify(inspectorCatalog).length).toBeLessThanOrEqual(20_577);
+    // get_project_structure's properties and target, above, then took it to 20,724.
+    expect(JSON.stringify(inspectorCatalog).length).toBeLessThanOrEqual(20_724);
     expect(byName.get('selection')?.outputSchema).toEqual({
       type: 'object',
       additionalProperties: true,

@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import type { ToolDefinition } from '../tools/definitions.js';
 import { createCodeMap, findSymbols, gitFiles, mapOverview, outlinePath, type CodeMap, type FileLister } from './code-map.js';
-import { forbiddenCommand } from './command-rules.js';
+import { commandHost, forbiddenCommand } from './command-rules.js';
 import { runShell, shellResultText, SHELL_DEFAULT_TIMEOUT_SECONDS, SHELL_MAX_TIMEOUT_SECONDS, middleCut } from './shell.js';
 import { createWorkspace, PathRefused, writeWhole, type Workspace } from './workspace.js';
 
@@ -407,10 +407,10 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
   async function shell(args: Record<string, unknown>): Promise<CodeToolResult> {
     const command = requiredString(args, 'command');
     if (command.trim() === '') return refused('command is empty.');
-    const forbidden = forbiddenCommand(command);
-    if (forbidden !== null) return refused(forbidden);
     const where = optionalString(args, 'cwd');
     const cwd = where === undefined || where.trim() === '' ? workspace.root : path.resolve(workspace.root, where);
+    const forbidden = forbiddenCommand(command, process.platform, commandHost(cwd));
+    if (forbidden !== null) return refused(forbidden);
     const folder = await fs.stat(cwd).catch(() => undefined);
     if (folder === undefined || !folder.isDirectory()) return refused(`${cwd} is not a folder.`);
     const timeout = optionalInteger(args, 'timeout_seconds', 1, SHELL_MAX_TIMEOUT_SECONDS) ?? SHELL_DEFAULT_TIMEOUT_SECONDS;

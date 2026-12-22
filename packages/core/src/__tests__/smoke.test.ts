@@ -299,7 +299,7 @@ describe('Smoke', () => {
       'if (String.IsNullOrEmpty(currentDirectory))\n            currentDirectory = null;',
     );
     expect(script.indexOf('String.IsNullOrEmpty(currentDirectory)')).toBeLessThan(
-      script.indexOf('bool started = CreateProcessW'),
+      script.indexOf('bool started = StartFromShell'),
     );
     expect(script).toContain('CREATE_SUSPENDED');
     expect(script).toContain('JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE');
@@ -325,6 +325,72 @@ describe('Smoke', () => {
     expect(script).not.toContain('$psi.UseShellExecute');
     expect(script).toContain("'C:\\Roblox\\RobloxStudioBeta.exe', 'C:\\Roblox\\RobloxStudioBeta.exe --task EditFile --localPlaceFile C:\\Places\\Baseplate.rbxl', $null)");
   });
+
+  const onWindows = process.platform === 'win32' ? test : test.skip;
+  onWindows('a Studio started from a process whose job lets nothing leave outlives that job', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-studio-job-'));
+    const seen = path.join(folder, 'seen.txt');
+    const program = path.join(folder, 'studio.vbs');
+    // Stands for Studio: a program with no window that keeps running and says what environment it got.
+    fs.writeFileSync(program, [
+      'Set files = CreateObject("Scripting.FileSystemObject")',
+      'Set seen = files.CreateTextFile(WScript.Arguments(0))',
+      'seen.Write CreateObject("WScript.Shell").ExpandEnvironmentStrings("%TESSEL_LAUNCH_TEST%")',
+      'seen.Close',
+      'WScript.Sleep 30000',
+    ].join('\r\n'));
+    // The job of Tessel's runtime (src-tauri's job_windows.rs): it ends what is in it when its last handle closes.
+    const joinJob = `Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RuntimeJob
+{
+    [DllImport("kernel32.dll")] private static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll")] private static extern bool SetInformationJobObject(IntPtr job, int kind, IntPtr data, uint length);
+    [DllImport("kernel32.dll")] private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+    public static bool Join()
+    {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        IntPtr data = Marshal.AllocHGlobal(144);
+        for (int at = 0; at < 144; at += 4) Marshal.WriteInt32(data, at, 0);
+        Marshal.WriteInt32(data, 16, 0x2000);
+        return SetInformationJobObject(job, 9, data, 144) && AssignProcessToJobObject(job, GetCurrentProcess());
+    }
+}
+'@
+if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
+    const start = buildWindowsStudioStartScript(
+      path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'wscript.exe'),
+      ['//B', program, seen],
+      { set: { TESSEL_LAUNCH_TEST: 'kept' } },
+    );
+    // The bridge is a Node process in that job, and Node puts each child in a second job, which does let it leave: a
+    // breakaway asked there succeeds and still leaves the child in the first one.
+    const bridge = path.join(folder, 'bridge.cjs');
+    fs.writeFileSync(bridge, `
+      const launcher = require('node:child_process').spawnSync('powershell.exe', ['-NoProfile', '-Command', ${JSON.stringify(start)}], {
+        input: 'MCP_STUDIO_LAUNCH_ACCEPT\\nMCP_STUDIO_LAUNCH_COMPLETE\\n', encoding: 'utf8', windowsHide: true,
+      });
+      process.stdout.write(launcher.stdout);
+      process.stderr.write(launcher.stderr);
+      process.exitCode = launcher.status;
+    `);
+    const launcher = spawnSync('powershell.exe', ['-NoProfile', '-Command', `${joinJob}\n& '${process.execPath}' '${bridge}'; exit $LASTEXITCODE`], {
+      encoding: 'utf8', windowsHide: true, timeout: 60_000,
+    });
+    const pid = (JSON.parse(launcher.stdout.split(/\r?\n/u)[0] || '{}') as { pid?: number }).pid;
+    try {
+      expect(launcher.stderr).toBe('');
+      expect(launcher.status).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(() => process.kill(pid as number, 0)).not.toThrow();
+      expect(fs.readFileSync(seen, 'utf8')).toBe('kept');
+    } finally {
+      try { process.kill(pid as number); } catch { /* it ended with the job, which the test reports */ }
+      fs.rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }, 90_000);
 
   test('Windows Studio shutdown uses a creation-checked process handle', () => {
     const script = buildWindowsStudioStopScript(47312, '133700123456');
@@ -370,7 +436,8 @@ describe('Smoke', () => {
       "[McpSuspendedStudio]::Start('C:\\Roblox\\RobloxStudioBeta.exe', 'C:\\Roblox\\RobloxStudioBeta.exe --task EditFile', 'C:\\Studio Workers\\worker''s-directory')",
     );
     expect(script).toContain('Start(string application, string commandLine, string currentDirectory)');
-    expect(script.match(/IntPtr\.Zero, currentDirectory, ref startup/g)).toHaveLength(2);
+    // Every way to start it: from the desktop shell, out of the job, and inside the job.
+    expect(script.match(/IntPtr\.Zero, currentDirectory, ref startup/g)).toHaveLength(3);
     expect(script).toContain('CREATE_SUSPENDED');
 
     expect(() => buildWindowsStudioStartScript('Studio.exe', [], {
@@ -471,6 +538,53 @@ describe('Smoke', () => {
       message: 'place_id 123 is already connected. Use the existing instance or launch a specific place_revision.',
     });
     expect(launch).not.toHaveBeenCalled();
+  });
+
+  test('manage_instance never launches a headless Studio of a place a Studio with a window has open, nor a second one', async () => {
+    // In a Team Create place, a second session of the same account closes the place in the first (seen live on 2026-12-20).
+    const request = { action: 'launch', source: 'published_place', place_id: 123, headless: true, wait_for_connection: false };
+    for (const open of [
+      { ...READY, instanceId: 'place:123', placeId: 123 },
+      { ...READY, pluginSessionId: 'headless', physicalSessionId: 'headless', instanceId: 'headless:123', placeId: 123, headless: true },
+    ]) {
+      const bridge = new BridgeService();
+      const tools = trackedTools(bridge);
+      bridge.registerInstance(open);
+      const launch = jest.fn();
+      (tools as any).instanceManager = { list: () => [], launch, refresh: (record: unknown) => record };
+      jest.spyOn(tools as any, '_deriveUniverseId').mockResolvedValue(456);
+
+      const refused = JSON.parse((await tools.manageInstance(request)).content[0].text);
+      expect(refused).toEqual(expect.objectContaining({ error: 'Place is already open.' }));
+      expect(launch).not.toHaveBeenCalled();
+    }
+  });
+
+  test('manage_instance launches a place whose earlier Studio record the process check just found not running', async () => {
+    // After a bridge restart nothing watches the old process: the launch's own check is its first miss (seen live on 2026-12-21).
+    const request = { action: 'launch', source: 'published_place', place_id: 123, headless: true, wait_for_connection: false };
+    const earlier = { recordId: 'earlier-window', source: 'published_place', placeId: 123, launchedAt: Date.now() - 3_600_000, state: 'connected' };
+    for (const [status, launches] of [['running', false], ['unknown', false], ['not_running', true]] as const) {
+      const bridge = new BridgeService();
+      const tools = trackedTools(bridge);
+      const launch = jest.fn(async (options) => ({
+        ...options, recordId: 'launch-headless', nativeProcessId: 7003, exe: 'RobloxStudioBeta.exe', args: [], launchedAt: Date.now(), state: 'launching',
+      }));
+      (tools as any).instanceManager = {
+        list: async () => [{ ...earlier, processObservationStatus: status, consecutiveConfirmedMisses: status === 'not_running' ? 1 : 0 }],
+        launch,
+        refresh: (record: unknown) => record,
+      };
+      jest.spyOn(tools as any, '_deriveUniverseId').mockResolvedValue(456);
+
+      const body = JSON.parse((await tools.manageInstance(request)).content[0].text);
+      if (launches) {
+        expect(body).toEqual(expect.objectContaining({ launch_id: 'launch-headless', state: 'launching' }));
+      } else {
+        expect(body).toEqual(expect.objectContaining({ error: 'Place is already open.' }));
+      }
+      expect(launch).toHaveBeenCalledTimes(launches ? 1 : 0);
+    }
   });
 
   test('manage_instance allows launching an explicit past revision for an already connected place', async () => {
@@ -934,6 +1048,36 @@ describe('Smoke', () => {
     }
   });
 
+  test('a process list taken before a Studio started does not say that this Studio exited', async () => {
+    const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-mcp-registry-'));
+    try {
+      const manager = trackedManager({
+        registry: new ManagedInstanceRegistry(registryDir),
+        confirmedExitMisses: 1,
+        confirmedExitGraceMs: 0,
+        // The refresh below reads the list that the launch took before its process existed.
+        snapshotCacheMs: 60_000,
+        processAdapter: {
+          currentBootId: () => 'boot-1',
+          resolveStudioExe: () => 'RobloxStudioBeta.exe',
+          spawnStudio: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return { pid: 9013, nativePid: 7663, nativeStartedAt: '133700123464', unref: () => {} };
+          },
+          listStudioProcesses: () => [],
+        },
+      });
+      const launched = await manager.launch({ source: 'local_file', localPlaceFile: '/tmp/stale-process-list-test.rbxl' });
+
+      await manager.refresh(launched);
+
+      expect(launched.state).toBe('launching');
+      expect(manager.peekByLaunchId(launched.recordId!)).toBe(launched);
+    } finally {
+      fs.rmSync(registryDir, { recursive: true, force: true });
+    }
+  });
+
   test('identity-required launch aborts when its caller disappears before authorization', async () => {
     const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-mcp-registry-'));
     const registry = new ManagedInstanceRegistry(registryDir);
@@ -1382,6 +1526,52 @@ describe('Smoke', () => {
     }
   });
 
+  test('closing a connected headless Studio saves through Studio and never stops a process whose save failed', async () => {
+    const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-mcp-registry-'));
+    const placeFile = path.join(registryDir, 'Place.rbxl');
+    fs.writeFileSync(placeFile, '<roblox />', 'utf8');
+    const liveProcessIds = new Set<number>();
+    const stopped: number[] = [];
+    const processAdapter = {
+      currentBootId: () => 'boot-1',
+      resolveStudioExe: () => 'RobloxStudioBeta.exe',
+      spawnStudio: () => {
+        liveProcessIds.add(7654);
+        return { pid: 9003, nativePid: 7654, unref: () => {} };
+      },
+      listStudioProcesses: () => [...liveProcessIds].map((Id) => ({ Id, Name: 'RobloxStudioBeta', Path: 'RobloxStudioBeta.exe', MainWindowTitle: '' })),
+      stopProcess: (pid: number) => {
+        stopped.push(pid);
+        liveProcessIds.delete(pid);
+      },
+    };
+
+    try {
+      const manager = trackedManager({ registryDir, processAdapter });
+      const record = await manager.launch({ source: 'local_file', localPlaceFile: placeFile, headless: true });
+      expect(record.args.slice(-1)).toEqual(['--headless']);
+      await manager.attachInstanceId(record, 'anon:headless');
+
+      manager.headlessPlaceCloser = async () => { throw new Error('The headless Studio did not save its place'); };
+      await expect(manager.close(record)).rejects.toThrow('did not save its place');
+      expect(stopped).toEqual([]);
+      expect(liveProcessIds.has(7654)).toBe(true);
+
+      // Studio saved and closed its place, then exited by itself.
+      const asked: string[] = [];
+      manager.headlessPlaceCloser = async (instanceId) => {
+        asked.push(instanceId);
+        liveProcessIds.delete(7654);
+        return 'Saved';
+      };
+      expect(await manager.close(record)).toMatchObject({ status: 'closed', instanceId: 'anon:headless', saved: 'Saved' });
+      expect(asked).toEqual(['anon:headless']);
+      expect(stopped).toEqual([]);
+    } finally {
+      fs.rmSync(registryDir, { recursive: true, force: true });
+    }
+  });
+
   test('manage_instance retains terminal status after an unconnected process exits', async () => {
     const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-mcp-registry-'));
     const liveProcessIds = new Set<number>();
@@ -1553,16 +1743,17 @@ describe('Smoke', () => {
         confirmedExitGraceMs: 5000,
       });
       const record = await manager.launch({ source: 'local_file', localPlaceFile: '/tmp/grace.rbxl' });
-      observedAt = 1500;
+      // The lists that follow come after the launch, on the launch's own clock.
+      observedAt = record.launchedAt + 500;
       await manager.attachInstanceId(record, 'anon:grace');
       spawned = false;
-      observedAt = 2000;
+      observedAt = record.launchedAt + 1000;
 
       await manager.refresh(record);
       expect(record.closedAt).toBeUndefined();
       expect(record.consecutiveConfirmedMisses).toBe(1);
 
-      observedAt = 8000;
+      observedAt = record.launchedAt + 7000;
       await manager.refresh(record);
       expect(record).toEqual(expect.objectContaining({
         state: 'exited',
@@ -1572,7 +1763,7 @@ describe('Smoke', () => {
       expect(record.closedAt).toEqual(expect.any(Number));
 
       spawned = true;
-      observedAt = 9000;
+      observedAt = record.launchedAt + 8000;
       await manager.attachInstanceId(record, 'anon:grace');
       expect(record).toEqual(expect.objectContaining({
         state: 'connected',
@@ -2226,6 +2417,25 @@ describe('Smoke', () => {
     ]);
   });
 
+  test('a headless launch uses only the forms Studio runs headless with: a place file that exists, or a published place', () => {
+    const placeFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-headless-')), 'Place.rbxl');
+    fs.writeFileSync(placeFile, '<roblox />', 'utf8');
+    try {
+      // `--task EditFile` in front opens a window, so it is left out.
+      expect(buildStudioLaunchArgs({ source: 'local_file', localPlaceFile: placeFile, headless: true }))
+        .toEqual(['-localPlaceFile', placeFile, '--headless']);
+      // Studio opens an empty place for a missing file, with no error.
+      expect(() => buildStudioLaunchArgs({ source: 'local_file', localPlaceFile: `${placeFile}.missing`, headless: true }))
+        .toThrow('does not exist');
+      expect(buildStudioLaunchArgs({ source: 'published_place', placeId: 1, universeId: 2, headless: true }))
+        .toEqual(['-placeId', '1', '--headless']);
+      expect(() => buildStudioLaunchArgs({ source: 'place_revision', placeId: 1, universeId: 2, placeVersion: 3, headless: true }))
+        .toThrow('A place revision is not opened headless');
+    } finally {
+      fs.rmSync(path.dirname(placeFile), { recursive: true, force: true });
+    }
+  });
+
   test('Windows Studio launch arguments preserve spaces and quotes', () => {
     expect(quoteWindowsCommandLineArg('--task')).toBe('--task');
     expect(quoteWindowsCommandLineArg('C:\\My Place\\place.rbxl')).toBe('"C:\\My Place\\place.rbxl"');
@@ -2347,6 +2557,7 @@ describe('Smoke', () => {
       source: 'baseplate',
       localPlaceFile,
       launchedAt: Date.now(),
+      args: [],
     };
 
     expect(matches(record, {

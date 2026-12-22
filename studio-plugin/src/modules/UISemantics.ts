@@ -123,11 +123,24 @@ function isDescendantOf(instance: Instance, ancestor: Instance): boolean {
 	return ok && result === true;
 }
 
+/**
+ * What a path of live UI names: from game, or from PlayerGui down with or without its name ("PlayerGui.Hud.Shop",
+ * "Hud.Shop"), as the place's own tree and scripts show it. One that is not in PlayerGui is given back as it is.
+ */
+function resolveUiPath(context: RuntimeUiContext, path: string): Instance | undefined {
+	if (path === "PlayerGui") return context.playerGui;
+	const fromGame = resolveInstance(path);
+	if (fromGame && isDescendantOf(fromGame, context.playerGui)) return fromGame;
+	const inner = path.sub(1, 10) === "PlayerGui." ? path.sub(11) : path;
+	const joint = inner.sub(1, 1) === "[" ? "" : ".";
+	return resolveInstance(`${getInstancePath(context.playerGui)}${joint}${inner}`) ?? fromGame;
+}
+
 function resolveUiRoot(context: RuntimeUiContext, request: UiRootRequest): Instance | Record<string, unknown> {
 	const root = request.ref !== undefined
 		? resolveInstance(undefined, request.ref)
 		: request.path !== undefined
-			? resolveInstance(request.path)
+			? resolveUiPath(context, request.path)
 			: context.playerGui;
 
 	if (!root) {
@@ -588,12 +601,6 @@ function matchesUiSelector(instance: Instance, selector: UiSelector, playerGui: 
 	if (selector.text !== undefined && !instanceMatchesText(instance, selector.text)) return false;
 	if (selector.ancestor !== undefined && !hasMatchingAncestor(instance, selector.ancestor, playerGui)) return false;
 	if (selector.visibleOnly && getUiTargetState(instance, playerGui).visible !== true) return false;
-	if (selector.ref !== undefined || selector.path !== undefined) {
-		const identity = safeIdentity(instance);
-		if (!identity) return false;
-		if (selector.ref !== undefined && identity.ref !== selector.ref) return false;
-		if (selector.path !== undefined && identity.path !== selector.path) return false;
-	}
 	return true;
 }
 
@@ -612,15 +619,15 @@ function sortedRelevantUiElements(playerGui: PlayerGui): Instance[] {
 }
 
 function resolveUiSelector(context: RuntimeUiContext, selector: UiSelector): Instance[] {
+	const byRef = selector.ref !== undefined ? resolveInstance(undefined, selector.ref) : undefined;
+	const byPath = selector.path !== undefined ? resolveUiPath(context, selector.path) : undefined;
 	let candidates: Instance[];
-	if (selector.ref !== undefined) {
-		const resolved = resolveInstance(undefined, selector.ref);
-		candidates = resolved && isDescendantOf(resolved, context.playerGui) ? [resolved] : [];
-	} else if (selector.path !== undefined) {
-		const resolved = resolveInstance(selector.path);
-		candidates = resolved && isDescendantOf(resolved, context.playerGui) ? [resolved] : [];
-	} else {
+	if (selector.ref === undefined && selector.path === undefined) {
 		candidates = sortedRelevantUiElements(context.playerGui);
+	} else {
+		const resolved = byRef ?? byPath;
+		const agree = selector.ref === undefined || selector.path === undefined || byRef === byPath;
+		candidates = resolved && agree && isDescendantOf(resolved, context.playerGui) ? [resolved] : [];
 	}
 
 	const matches: Instance[] = [];

@@ -77,8 +77,9 @@ tools only.
   applies all of its replacements or none. Writes are atomic.
 - `shell` runs commands with your own permissions. Your MCP client asks before
   each call unless you allow the tool. A few commands are always refused: a
-  force push, staging every file at once, skipping git hooks, and deletes that
-  follow a link out of their folder. Use `--no-shell` to turn the tool off.
+  force push, staging every file at once, skipping git hooks, deletes that
+  follow a link out of their folder, and deletes of your home folder, a whole
+  drive or a system folder. Use `--no-shell` to turn the tool off.
 - The HTTP bridge listens on 127.0.0.1 only and needs a token
   (`~/.tessel-mcp/auth-token`).
 

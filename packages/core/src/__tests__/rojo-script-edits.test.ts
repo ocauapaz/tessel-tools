@@ -111,6 +111,19 @@ describe('script edits on a Rojo-linked place', () => {
     expect(result.errorCode).toBeUndefined();
     expect(fs.readFileSync(file, 'utf8')).toBe('local x = 2\n');
   });
+  test('a headless Studio has no Rojo link: link_project refuses, and an edit goes into Studio with the file untouched', async () => {
+    const { tools, calls, file } = await setup('local x = 1\n');
+    const bridge = (tools as unknown as { bridge: BridgeService }).bridge;
+    (tools as unknown as { _captureStudioOwner: unknown })._captureStudioOwner = () => undefined;
+    jest.spyOn(bridge, 'getInstances').mockReturnValue([{ instanceId: 'place:1', headless: true, physicalSessionId: 'peer' } as never]);
+    const refused = body(await tools.manageInstance({ action: 'link_project', project: path.join(path.dirname(path.dirname(file)), 'default.project.json') }));
+    expect(refused).toMatchObject({ errorCode: 'rojo_link_invalid', error: expect.stringContaining('headless Studio') });
+    // Only the Tessel app keeps the files in step; a client of this server alone edits the scripts in Studio.
+    expect(refused).toMatchObject({ error: expect.stringMatching(/script tools.*In the Tessel app/) });
+    body(await tools.editScriptLines('game.ServerScriptService.Main', 'x = 1', 'x = 2'));
+    expect(studioWrites(calls)).toHaveLength(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('local x = 1\n');
+  });
   test('unlinked: requests are exactly as before', async () => {
     const { tools, calls } = await setup('local x = 1\n', { link: false });
     await tools.editScriptLines('game.ServerScriptService.Main', 'x = 1', 'x = 2');
@@ -313,6 +326,7 @@ describe('script edits on a Rojo-linked place', () => {
     (tools as unknown as { _resolveInstanceId: unknown })._resolveInstanceId = () => 'anon:xyz';
     (tools as unknown as { bridge: unknown }).bridge = {
       getEquivalentInstanceIds: (id: string) => (id === 'anon:xyz' ? ['anon:xyz', 'place:1'] : [id]),
+      getInstances: () => [],
     };
     expect((tools as unknown as { _rojoLinkFor: (id?: string) => unknown })._rojoLinkFor()).toBe(link);
   });

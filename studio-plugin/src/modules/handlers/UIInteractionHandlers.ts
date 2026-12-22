@@ -171,7 +171,7 @@ function interactUi(requestData: Record<string, unknown>): Record<string, unknow
 
 	const candidates = UISemantics.resolveUiSelector(context, UISemantics.getUiSelector(requestData));
 	if (candidates.size() === 0) {
-		return requestError("ui_target_not_found", "No PlayerGui element matched the selector.");
+		return requestError("ui_target_not_found", "No PlayerGui element matched the selector. A path starts at PlayerGui (Hud.Shop) or at game; inspect_ui lists the elements shown now.");
 	}
 	if (candidates.size() > 1) {
 		return {

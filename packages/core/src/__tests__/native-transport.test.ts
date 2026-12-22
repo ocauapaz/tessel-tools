@@ -4,6 +4,7 @@ import { BridgeService } from '../bridge-service.js';
 import type { BuiltinClient, BuiltinStudio, BuiltinToolResult } from '../native/builtin-client.js';
 import {
   dispatchLuau,
+  EDIT_CHANGE_DURING_PLAY,
   identityLuau,
   instanceIdOf,
   isBootReply,
@@ -44,6 +45,12 @@ class FakeStudio implements BuiltinClient {
   /** What `EncodingService` does in this Studio: both packings, base64 alone, or neither. */
   encoding: 'zstd' | 'base64' | 'none' = 'zstd';
   placeId = 0;
+  /** A Studio with no window, and what its save_place answers. */
+  headless = false;
+  /** Whether `execute_luau` reaches Edit during a playtest, which Studio's state says since 2026-12-16. */
+  editDuringPlay = false;
+  saveFails = false;
+  saveStatus = 'Saved';
   anon: string | undefined = 'guid-1';
   handler: (endpoint: string, body: unknown, type: string) => unknown = () => ({ success: true });
 
@@ -69,8 +76,12 @@ class FakeStudio implements BuiltinClient {
   async callTool(name: string, args: Record<string, unknown>): Promise<BuiltinToolResult> {
     this.calls.push({ name, args });
     if (name === 'get_studio_state') {
-      return { text: `- Current Studio Mode: ${this.mode}\n- Available DataModels: ${this.dataModels.join(', ')}\n`, isError: false };
+      const window = this.headless ? '- This is a headless session: the place has no window.\n' : '';
+      const edit = this.editDuringPlay && this.mode !== 'Edit' ? '- Edit is also available during this playtest to tools whose description says so\n' : '';
+      return { text: `- Current Studio Mode: ${this.mode}\n- Available DataModels: ${this.dataModels.join(', ')}\n${edit}${window}`, isError: false };
     }
+    if (name === 'save_place') return this.saveFails ? { text: 'the file is locked', isError: true } : { text: this.saveStatus, isError: false };
+    if (name === 'close_place') return { text: 'closed', isError: false };
     if (name === 'start_stop_play') {
       this.mode = args.is_start === true ? 'Play' : 'Edit';
       this.dataModels = args.is_start === true ? ['Client', 'Server'] : ['Edit'];
@@ -163,7 +174,11 @@ function setup(studio = new FakeStudio(), allowEndpoint?: (endpoint: string) => 
 describe('native transport helpers', () => {
   it('reads the mode and the DataModels of get_studio_state', () => {
     expect(parseStudioState('- Current Studio Mode: Play\n- Available DataModels: Client, Server\n- Focused DataModel: Client'))
-      .toEqual({ mode: 'Play', dataModels: ['Client', 'Server'] });
+      .toEqual({ mode: 'Play', dataModels: ['Client', 'Server'], headless: false });
+    expect(parseStudioState('- Current Studio Mode: Edit\n- Available DataModels: Edit\n- This is a headless session: the place has no window.'))
+      .toEqual({ mode: 'Edit', dataModels: ['Edit'], headless: true });
+    expect(parseStudioState('- Current Studio Mode: Play\n- Available DataModels: Client, Server\n- Focused DataModel: Client\n- Edit is also available during this playtest to tools whose description says so'))
+      .toEqual({ mode: 'Play', dataModels: ['Edit', 'Client', 'Server'], headless: false });
     expect(parseStudioState('nothing here')).toBeUndefined();
   });
 
@@ -202,6 +217,9 @@ describe('native transport helpers', () => {
     expect(instanceIdOf(parseIdentity('{"placeId":42,"name":"P","running":false}')!)).toBe('place:42');
     expect(instanceIdOf(parseIdentity('{"placeId":0,"name":"P","anon":"g","running":false}')!)).toBe('anon:g');
     expect(instanceIdOf(parseIdentity('{"placeId":0,"name":"P","running":false}')!)).toBeUndefined();
+    // A headless Studio of a published place is an instance of its own, beside a Studio with a window on that place.
+    expect(instanceIdOf(parseIdentity('{"placeId":42,"name":"P","running":false}')!, true)).toBe('headless:42');
+    expect(instanceIdOf(parseIdentity('{"placeId":0,"name":"P","anon":"g","running":false}')!, true)).toBe('anon:g');
   });
 
   it('gives an unpublished place an anon id only in Edit', () => {
@@ -277,6 +295,94 @@ describe('NativeStudioTransport', () => {
     expect(await bridge.sendRequest('/api/stop-playtest', {}, 'place:99', 'edit')).toEqual({ success: true, message: 'Playtest stopped.' });
     await transport.tick();
     expect(bridge.getPublicInstances().map((peer) => peer.role)).toEqual(['edit']);
+    transport.close();
+  });
+
+  it('reads Edit during a playtest when Studio says it can, and refuses a change, a second test and the Edit capture', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.placeId = 99;
+    studio.editDuringPlay = true;
+    studio.handler = (endpoint, _body, type) => ({ success: true, endpoint, type });
+    await transport.tick();
+    await bridge.sendRequest('/api/start-playtest', { mode: 'play' }, 'place:99', 'edit');
+    await transport.tick();
+    expect(bridge.getPublicInstances().map((peer) => peer.role).sort()).toEqual(['client-1', 'edit', 'server']);
+    const ran = async (endpoint: string) => await bridge.sendRequest(endpoint, {}, 'place:99', 'edit') as Record<string, unknown>;
+    for (const endpoint of ['/api/place-info', '/api/grep-scripts', '/api/get-script-source', '/api/capture-read']) {
+      expect(await ran(endpoint)).toEqual({ success: true, endpoint, type: 'Edit' });
+    }
+    // Luau can read or change, so it runs, and its answer says what the running test does not see.
+    expect(await ran('/api/execute-luau')).toMatchObject({ success: true, message: expect.stringContaining('running test does not see') });
+    // Studio keeps no undo step for a change made now, and the running test would not see it.
+    for (const endpoint of ['/api/set-script-source', '/api/build-instances', '/api/set-properties']) {
+      expect(await ran(endpoint)).toEqual({ error: EDIT_CHANGE_DURING_PLAY });
+    }
+    for (const endpoint of ['/api/start-playtest', '/api/multiplayer-test-start']) {
+      expect(await ran(endpoint)).toEqual({ error: 'A test is already running' });
+    }
+    // Studio shows the playtest, so a capture of the Edit view has nothing to draw.
+    expect(await bridge.sendRequest('/api/capture-screenshot', {}, 'place:99', 'edit'))
+      .toEqual({ error: expect.stringContaining('shows the playtest') });
+    transport.close();
+  });
+
+  it('refuses the capture of a headless playtest client at once, with nothing run in the client', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.placeId = 99;
+    studio.headless = true;
+    await transport.tick();
+    await bridge.sendRequest('/api/start-playtest', { mode: 'play' }, 'headless:99', 'edit');
+    await transport.tick();
+    const ran = studio.calls.length;
+    const refused = await bridge.sendRequest('/api/capture-begin', {}, 'headless:99', 'client-1');
+    expect(refused).toEqual({ error: expect.stringContaining('no window') });
+    // This server also runs without the Tessel app, so it does not say what the app does.
+    expect(refused).toEqual({ error: expect.not.stringContaining('app') });
+    expect(studio.calls.length).toBe(ran);
+    transport.close();
+  });
+
+  it('tells a headless Studio from one with a window, and saves before it closes a headless place', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.placeId = 99;
+    await transport.tick();
+    const names = () => studio.calls.map((call) => call.name).filter((name) => name === 'save_place' || name === 'close_place');
+    expect(await bridge.sendRequest('/api/headless-session', {}, 'place:99', 'edit')).toEqual({ success: true, headless: false });
+    // A Studio with a window is never closed this way.
+    expect(await bridge.sendRequest('/api/close-headless-place', {}, 'place:99', 'edit')).toEqual({ error: expect.stringContaining('not a headless session') });
+    expect(names()).toEqual([]);
+
+    studio.headless = true;
+    await transport.tick();
+    expect(await bridge.sendRequest('/api/headless-session', {}, 'place:99', 'edit')).toEqual({ success: true, headless: true });
+    // The Edit capture never calls back with no window: it says so at once.
+    expect(await bridge.sendRequest('/api/capture-screenshot', {}, 'place:99', 'edit')).toEqual({ error: expect.stringContaining('no window') });
+    // A save that fails leaves the place open.
+    studio.saveFails = true;
+    expect(await bridge.sendRequest('/api/close-headless-place', {}, 'place:99', 'edit')).toEqual({ error: expect.stringContaining('the file is locked') });
+    expect(names()).toEqual(['save_place']);
+    studio.saveFails = false;
+    // So does a save Studio answered without an error but did not make.
+    studio.saveStatus = 'NeedsUserAction';
+    expect(await bridge.sendRequest('/api/close-headless-place', {}, 'place:99', 'edit')).toEqual({ error: expect.stringContaining('NeedsUserAction') });
+    expect(names()).toEqual(['save_place', 'save_place']);
+    studio.saveStatus = 'Saved';
+    expect(await bridge.sendRequest('/api/close-headless-place', {}, 'place:99', 'edit')).toEqual({ success: true, saved: 'Saved' });
+    expect(names()).toEqual(['save_place', 'save_place', 'save_place', 'close_place']);
+    transport.close();
+  });
+
+  it('lists a headless Studio as headless, and a Studio with a window with no such mark', async () => {
+    const windowed = setup();
+    windowed.studio.placeId = 98;
+    await windowed.transport.tick();
+    expect(windowed.bridge.getPublicInstances()[0]).not.toHaveProperty('headless');
+    windowed.transport.close();
+    const { bridge, transport, studio } = setup();
+    studio.placeId = 99;
+    studio.headless = true;
+    await transport.tick();
+    expect(bridge.getPublicInstances()[0]).toMatchObject({ instanceId: 'headless:99', placeId: 99, headless: true });
     transport.close();
   });
 
@@ -390,6 +496,32 @@ describe('NativeStudioTransport', () => {
     transport.close();
   });
 
+  it('polls at once after Luau that starts or ends a Server & Clients test, as the hub does it', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.placeId = 99;
+    transport.start();
+    const until = async (test: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 2_000;
+      while (!test()) {
+        if (Date.now() > deadline) throw new Error('the peers did not change within 2 s of a 60 s poll');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    const roles = () => bridge.getPublicInstances().map((peer) => peer.role).sort().join(',');
+    await until(() => roles() === 'edit');
+    studio.handler = (_endpoint, body) => {
+      const starts = String((body as { code?: string }).code).includes('ExecuteMultiplayerTestAsync');
+      studio.mode = starts ? 'Play' : 'Edit';
+      studio.dataModels = starts ? ['Client', 'Server'] : ['Edit'];
+      return { success: true };
+    };
+    await bridge.sendRequest('/api/execute-luau', { code: 'sts.ExecuteMultiplayerTestAsync(sts, 2)' }, 'place:99', 'edit');
+    await until(() => roles() === 'client-1,edit,server');
+    await bridge.sendRequest('/api/eval-runtime', { code: 'game:GetService("StudioTestService"):EndTest(1)' }, 'place:99', 'server');
+    await until(() => roles() === 'edit');
+    transport.close();
+  });
+
   it('gives a Client of an unpublished place the Server id', async () => {
     const { bridge, transport, studio } = setup();
     studio.mode = 'Play';
@@ -456,7 +588,7 @@ describe('NativeStudioTransport', () => {
     }
   });
 
-  it('keeps a running request when a poll finds Studio too busy to answer, and drops the sessions once none runs', async () => {
+  it('keeps a running request when the list of Studios does not come, and drops the sessions once none runs', async () => {
     const { bridge, transport, studio } = setup();
     let closes = 0;
     studio.close = () => { closes += 1; };
@@ -465,8 +597,8 @@ describe('NativeStudioTransport', () => {
     let release = (): void => undefined;
     const frozen = new Promise<void>((resolve) => { release = resolve; });
     let dispatched = false;
+    studio.listStudios = async () => { throw new Error("Studio's MCP host did not answer within 10 s"); };
     studio.callTool = async (name, args) => {
-      if (name === 'get_studio_state') throw new Error("Studio's get_studio_state did not answer within 10 s");
       if (String(args.code ?? '').includes('rt.dispatch("')) {
         dispatched = true;
         await frozen;
@@ -484,6 +616,117 @@ describe('NativeStudioTransport', () => {
     await transport.tick();
     expect(bridge.getPublicInstances()).toHaveLength(0);
     expect(closes).toBe(1);
+    transport.close();
+  });
+
+  // A test window that closed left its read unanswered for 10 s: the bridge then dropped every Studio, and the next
+  // multiplayer_start failed with "instance_id is not connected" (3 of 13 starts in ten days).
+  it('waits for no Studio that does not answer: the others register, and none of them is dropped', async () => {
+    const { bridge, transport, studio } = setup();
+    let closes = 0;
+    studio.close = () => { closes += 1; };
+    studio.placeId = 7;
+    await transport.tick();
+    const answer = studio.callTool.bind(studio);
+    let fail: (error: Error) => void = () => undefined;
+    let asked = 0;
+    const open = ['studio-a', 'closing'];
+    studio.listStudios = async () => open.map((id) => ({ id }));
+    studio.callTool = async (name, args) => {
+      if (args.studio_id === 'closing') {
+        asked += 1;
+        return new Promise((_resolve, reject) => { fail = reject; });
+      }
+      if (args.studio_id === 'studio-b' && String(args.code ?? '').includes('__TesselPlaceId')) {
+        return { text: JSON.stringify({ placeId: 8, name: 'Other', running: false }), isError: false };
+      }
+      return answer(name, args);
+    };
+    const began = Date.now();
+    await transport.tick();
+    open.push('studio-b');
+    await transport.tick();
+    expect(Date.now() - began).toBeLessThan(2_000);
+    expect(bridge.getPublicInstances().map((peer) => peer.instanceId).sort()).toEqual(['place:7', 'place:8']);
+    // Its first read still waits, so no poll sends it another.
+    expect(asked).toBe(1);
+    open.splice(1, 1);
+    await transport.tick();
+    fail(new Error("Studio's get_studio_state did not answer within 10 s"));
+    await transport.tick();
+    expect(bridge.getPublicInstances().map((peer) => peer.instanceId).sort()).toEqual(['place:7', 'place:8']);
+    expect(closes).toBe(0);
+    transport.close();
+  });
+
+  // Each window of a Server & Clients test is a Studio of its own that lists both DataModels and reaches one. In a place
+  // that was never published only the server can read the place's id: every such test failed after 90 s with no client.
+  it('gives the client window of an unpublished place the id of the one test server that has no client', async () => {
+    const { bridge, transport, studio } = setup();
+    await transport.tick();
+    const answer = studio.callTool.bind(studio);
+    const reads: Record<string, string> = { srv: 'Server', cli: 'Client' };
+    const open = ['studio-a', 'srv', 'cli'];
+    studio.listStudios = async () => open.map((id) => ({ id }));
+    studio.callTool = async (name, args) => {
+      const own = reads[String(args.studio_id)];
+      if (own === undefined) return answer(name, args);
+      if (name === 'get_studio_state') return { text: '- Current Studio Mode: Play\n- Available DataModels: Client, Server', isError: false };
+      if (args.datamodel_type !== own) return { text: 'Target is not reachable', isError: true };
+      return { text: JSON.stringify({ placeId: 0, name: 'Game', running: true, ...(own === 'Server' ? { anon: 'guid-1' } : {}) }), isError: false };
+    };
+    await transport.tick();
+    await transport.tick();
+    expect(bridge.getPublicInstances().map((peer) => `${peer.instanceId}/${peer.role}`).sort()).toEqual(['anon:guid-1/client-1', 'anon:guid-1/edit', 'anon:guid-1/server']);
+    transport.close();
+  });
+
+  // A test window lists the DataModels it does not reach, and took 1 to 3 s to say so of each: read one after the other,
+  // the window's own registered 4 to 6 s after it had opened (2026-12-22).
+  it('waits for no DataModel that a window cannot reach, and registers the client of an unpublished place after its server', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.mode = 'Play';
+    studio.dataModels = ['Client', 'Server'];
+    studio.editDuringPlay = true;
+    const answer = studio.callTool.bind(studio);
+    studio.callTool = async (name, args) => {
+      if (args.datamodel_type === 'Edit') return new Promise(() => undefined);
+      if (args.datamodel_type === 'Server') await new Promise((resolve) => setTimeout(resolve, 50));
+      return answer(name, args);
+    };
+    await transport.tick();
+    expect(bridge.getPublicInstances().map((peer) => `${peer.instanceId}/${peer.role}`).sort()).toEqual(['anon:guid-1/client-1', 'anon:guid-1/server']);
+    transport.close();
+  });
+
+  it('keeps a Studio that is open but busy, and drops one whose place closed, with one log line for each', async () => {
+    const studio = new FakeStudio();
+    const logs: string[] = [];
+    const bridge = new BridgeService();
+    const transport = new NativeStudioTransport({
+      bridge, connect: async () => studio, chunk: () => CHUNK, serverVersion: '3.0.3', pluginVariant: 'main', pollMs: 60_000, log: (line) => logs.push(line),
+    });
+    await transport.tick();
+    const answer = studio.callTool.bind(studio);
+    const count = (text: string) => logs.filter((line) => line.includes(text)).length;
+    studio.callTool = async (name, args) => {
+      if (name === 'get_studio_state') throw new Error("Studio's get_studio_state did not answer within 10 s");
+      return answer(name, args);
+    };
+    for (let poll = 0; poll < 3; poll += 1) await transport.tick();
+    expect(bridge.getPublicInstances()).toHaveLength(1);
+    expect(count('did not answer within 10 s')).toBe(1);
+    studio.callTool = answer;
+    await transport.tick();
+
+    studio.callTool = async (name, args) => (name === 'get_studio_state' ? { text: 'Place is not open', isError: true } : answer(name, args));
+    for (let poll = 0; poll < 3; poll += 1) await transport.tick();
+    expect(bridge.getPublicInstances()).toHaveLength(0);
+    expect(count('Place is not open')).toBe(1);
+
+    studio.callTool = answer;
+    await transport.tick();
+    expect(bridge.getPublicInstances()).toHaveLength(1);
     transport.close();
   });
 

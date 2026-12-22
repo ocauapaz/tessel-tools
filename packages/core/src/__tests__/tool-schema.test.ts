@@ -465,6 +465,7 @@ describe('Tool schema compatibility', () => {
     ]);
     expect(Object.keys(props).sort()).toEqual([
       'action',
+      'headless',
       'instance_id',
       'launch_id',
       'local_place_file',

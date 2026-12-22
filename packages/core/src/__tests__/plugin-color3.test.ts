@@ -28,6 +28,23 @@ class PhysicalProperties {
   constructor(...values: number[]) { this.values = values; }
 }
 
+class Rect {
+  readonly values: number[];
+  constructor(...values: number[]) { this.values = values; }
+}
+class Font {
+  constructor(readonly Family: string, readonly Weight = 'Regular', readonly Style = 'Normal') {}
+  static fromEnum(item: string) { return new Font(`enum:${item}`); }
+  static fromName(name: string, weight?: string, style?: string) { return new Font(`rbxasset://fonts/families/${name}.json`, weight, style); }
+}
+/** An Enum as Luau reads one: an item it does not have is an error. */
+const enumOf = (type: string, ...names: string[]) => new Proxy({}, {
+  get: (_target, name) => {
+    if (names.includes(String(name))) return name;
+    throw new Error(`${String(name)} is not a valid member of "Enum.${type}"`);
+  },
+});
+
 type Convert = (instance: object, property: string, value: unknown) => unknown;
 
 async function loadConvert(): Promise<Convert> {
@@ -49,11 +66,15 @@ async function loadConvert(): Promise<Convert> {
     Vector3,
     UDim,
     PhysicalProperties,
+    Rect,
+    Font,
+    Enum: { Font: enumOf('Font', 'FredokaOne'), FontWeight: enumOf('FontWeight', 'Bold', 'Regular'), FontStyle: enumOf('FontStyle', 'Italic', 'Normal') },
+    string: { find: (text: string, pattern: string) => { const at = text.indexOf(pattern); return at < 0 ? [undefined] : [at + 1]; } },
     math: Math,
     game: { GetService: () => ({ GenerateGUID: () => 'plugin-color3-session' }) },
     typeIs: (value: unknown, kind: string) => (kind === 'table' ? typeof value === 'object' && value !== null : typeof value === kind),
     typeOf: (value: unknown) =>
-      value instanceof Color3 ? 'Color3' : value instanceof Vector3 ? 'Vector3' : value instanceof UDim ? 'UDim' : typeof value,
+      value instanceof Color3 ? 'Color3' : value instanceof Vector3 ? 'Vector3' : value instanceof UDim ? 'UDim' : value instanceof Rect ? 'Rect' : value instanceof Font ? 'Font' : typeof value,
     tostring: (value: unknown) => String(value),
     pcall: (callback: (...args: unknown[]) => unknown, ...args: unknown[]) => {
       try {
@@ -182,5 +203,40 @@ describe('plugin UDim conversion', () => {
     const corner = { CornerRadius: new UDim(0, 0) };
     expect(() => convert(corner, 'CornerRadius', [0, 8, 1])).toThrow(/UDim is \[scale, offset\] or \{Scale, Offset\}/);
     expect(() => convert(corner, 'CornerRadius', 8)).toThrow(/UDim is/);
+  });
+});
+
+// Four SliceCenter and six FontFace values of real runs reached Studio as a table or a string: "Rect2D expected, got table".
+describe('plugin Rect and Font conversion', () => {
+  beforeAll(() => {
+    Object.defineProperty(Object.prototype, 'size', {
+      configurable: true,
+      value(this: unknown) {
+        return Array.isArray(this) ? this.length : 0;
+      },
+    });
+  });
+  afterAll(() => {
+    delete (Object.prototype as unknown as { size?: unknown }).size;
+  });
+
+  test('a Rect takes four numbers or its two corners', async () => {
+    const convert = await loadConvert();
+    const image = { SliceCenter: new Rect(0, 0, 0, 0) };
+    expect(convert(image, 'SliceCenter', [50, 50, 226, 226])).toEqual(new Rect(50, 50, 226, 226));
+    expect(convert(image, 'SliceCenter', { min: [50, 50], max: [226, 226] })).toEqual(new Rect(50, 50, 226, 226));
+    expect(() => convert(image, 'SliceCenter', [50, 50])).toThrow(/Rect is \[minX, minY, maxX, maxY\]/);
+  });
+
+  test('a Font takes the name of an Enum.Font item or of a family, an asset path, or a family with its weight and style', async () => {
+    const convert = await loadConvert();
+    const label = { FontFace: new Font('rbxasset://fonts/families/SourceSansPro.json') };
+    expect(convert(label, 'FontFace', 'FredokaOne')).toEqual(new Font('enum:FredokaOne'));
+    expect(convert(label, 'FontFace', 'GothamSSm')).toEqual(new Font('rbxasset://fonts/families/GothamSSm.json'));
+    expect(convert(label, 'FontFace', 'rbxassetid://12187365364')).toEqual(new Font('rbxassetid://12187365364'));
+    expect(convert(label, 'FontFace', { Family: 'GothamSSm', Weight: 'Bold' })).toEqual(new Font('rbxasset://fonts/families/GothamSSm.json', 'Bold'));
+    expect(convert(label, 'FontFace', { Family: 'rbxassetid://12187365364', Style: 'Italic' })).toEqual(new Font('rbxassetid://12187365364', 'Regular', 'Italic'));
+    expect(() => convert(label, 'FontFace', { Family: 'GothamSSm', Weight: 'Fat' })).toThrow(/Fat is not a valid member/);
+    expect(() => convert(label, 'FontFace', { Weight: 'Bold' })).toThrow(/Font is a name/);
   });
 });

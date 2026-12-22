@@ -46,7 +46,27 @@ export interface StudioLaunchOptions {
   processEnvironment?: StudioProcessEnvironmentPatch;
   studioWorkingDirectory?: string;
   requireProcessIdentity?: boolean;
+  /** Headless Studio (Roblox's early access program): no window; only a local place file or a baseplate. */
+  headless?: boolean;
 }
+
+/** The argument that makes a Studio headless; a record holds it in `args`, so the registry needs no field for it. */
+export const HEADLESS_STUDIO_ARG = '--headless';
+
+/** Whether this launch asked for a Studio with no window. */
+export function isHeadlessLaunch(record: Pick<ManagedStudioInstance, 'args'>): boolean {
+  return record.args.includes(HEADLESS_STUDIO_ARG);
+}
+
+/**
+ * Saves and closes the place of a connected headless Studio through Studio itself, and answers what the save
+ * said (Saved, or NotNeeded when there was nothing to save), or throws why it did not.
+ * Stopping the process instead loses every edit that was not saved.
+ */
+export type HeadlessPlaceCloser = (instanceId: string) => Promise<string>;
+
+/** How long a headless Studio gets to exit by itself after it closed its place. */
+const HEADLESS_EXIT_WAIT_MS = 20_000;
 
 export type StudioLaunchState = ManagedInstanceLifecycleState;
 
@@ -221,7 +241,7 @@ export class StudioLaunchPreDispatchError extends Error {
 }
 
 export type ManagedStudioCloseResult =
-  | { status: 'closed'; launchId?: string; instanceId?: string }
+  | { status: 'closed'; launchId?: string; instanceId?: string; /** What Studio's save answered, for a headless Studio that saved its place. */ saved?: string }
   | { status: 'already_closed'; launchId?: string; instanceId?: string }
   | { status: 'not_found'; launchId?: string; instanceId?: string };
 
@@ -458,6 +478,9 @@ public sealed class McpSuspendedStudio : IDisposable
 {
     private const uint CREATE_SUSPENDED = 0x00000004;
     private const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+    private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    private const uint PROCESS_CREATE_PROCESS = 0x00000080;
+    private const int PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000;
     private const uint RESUME_FAILED = 0xFFFFFFFF;
     private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     private const int JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
@@ -486,6 +509,13 @@ public sealed class McpSuspendedStudio : IDisposable
         public IntPtr hStdInput;
         public IntPtr hStdOutput;
         public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfoEx
+    {
+        public StartupInfo StartupInfo;
+        public IntPtr AttributeList;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -552,6 +582,37 @@ public sealed class McpSuspendedStudio : IDisposable
         string currentDirectory,
         ref StartupInfo startupInfo,
         out ProcessInformation processInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string applicationName,
+        StringBuilder commandLine,
+        IntPtr processAttributes,
+        IntPtr threadAttributes,
+        bool inheritHandles,
+        uint creationFlags,
+        IntPtr environment,
+        string currentDirectory,
+        ref StartupInfoEx startupInfo,
+        out ProcessInformation processInformation);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
+
+    [DllImport("kernel32.dll")]
+    private static extern void DeleteProcThreadAttributeList(IntPtr list);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateJobObjectW(IntPtr jobAttributes, string name);
@@ -643,6 +704,47 @@ public sealed class McpSuspendedStudio : IDisposable
             throw new InvalidOperationException("Unexpected Studio process wait result: " + wait);
     }
 
+    // The job of Tessel's runtime lets no process leave, and a new process joins the jobs of its parent. With the
+    // desktop shell as its parent, Studio is in no job of Tessel's, so it stays open when Tessel closes. A breakaway
+    // cannot do this: Node puts each child in a job of its own that does allow one, so the breakaway succeeds and
+    // leaves only that job. False when there is no desktop shell to start it from.
+    private static bool StartFromShell(string application, string commandLine, string currentDirectory, out ProcessInformation created)
+    {
+        created = new ProcessInformation();
+        uint shellId;
+        if (GetWindowThreadProcessId(GetShellWindow(), out shellId) == 0)
+            return false;
+        IntPtr shell = OpenProcess(PROCESS_CREATE_PROCESS, false, shellId);
+        if (shell == IntPtr.Zero)
+            return false;
+        IntPtr size = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        IntPtr list = Marshal.AllocHGlobal(size);
+        IntPtr parent = Marshal.AllocHGlobal(IntPtr.Size);
+        bool initialized = false;
+        try
+        {
+            Marshal.WriteIntPtr(parent, shell);
+            initialized = InitializeProcThreadAttributeList(list, 1, 0, ref size);
+            if (!initialized || !UpdateProcThreadAttribute(list, 0, new IntPtr(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS), parent, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Setting the parent of the Studio process failed");
+            var startup = new StartupInfoEx();
+            startup.StartupInfo.cb = Marshal.SizeOf(startup);
+            startup.AttributeList = list;
+            if (!CreateProcessW(application, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, currentDirectory, ref startup, out created))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW from the desktop shell failed");
+            return true;
+        }
+        finally
+        {
+            if (initialized)
+                DeleteProcThreadAttributeList(list);
+            Marshal.FreeHGlobal(parent);
+            Marshal.FreeHGlobal(list);
+            CloseHandle(shell);
+        }
+    }
+
     public static McpSuspendedStudio Start(string application, string commandLine, string currentDirectory)
     {
         if (String.IsNullOrEmpty(currentDirectory))
@@ -657,7 +759,8 @@ public sealed class McpSuspendedStudio : IDisposable
             startup.cb = Marshal.SizeOf(startup);
             ProcessInformation created;
             uint flags = CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB;
-            bool started = CreateProcessW(application, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, currentDirectory, ref startup, out created);
+            bool started = StartFromShell(application, commandLine, currentDirectory, out created)
+                || CreateProcessW(application, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, currentDirectory, ref startup, out created);
             if (!started && Marshal.GetLastWin32Error() == 5)
                 started = CreateProcessW(application, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED, IntPtr.Zero, currentDirectory, ref startup, out created);
             if (!started)
@@ -1256,7 +1359,36 @@ export function resolveStudioExe(): string {
     throw new Error(`RobloxStudioBeta.exe not found under ${root}. Set ROBLOX_STUDIO_EXE.`);
   }
 
-  return candidates[0];
+  let registered: string | undefined;
+  try {
+    const exe = registeredClientExe(run(isWsl() ? 'reg.exe' : 'reg', ['query', STUDIO_INSTALL_KEY, '/v', 'clientExe']));
+    registered = exe === undefined ? undefined : toWslPath(exe);
+  } catch {
+    // reg answers an error when Roblox's installer registered no Studio: the newest install is then the one.
+  }
+  return pickStudioExe(registered, candidates);
+}
+
+/** Where Roblox's installer records the Studio it installed last (`clientExe`), the one its launcher starts. */
+const STUDIO_INSTALL_KEY = 'HKCU\\Software\\ROBLOX Corporation\\Environments\\roblox-studio';
+
+/** The `clientExe` path in the output of `reg query`, or undefined when it names none. */
+export function registeredClientExe(regOutput: string): string | undefined {
+  const match = /^\s*clientExe\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(regOutput);
+  return match?.[1];
+}
+
+/**
+ * The Studio to start among the installs under Versions (`candidates`, newest file first): the one Roblox's
+ * installer registered, when it is one of them, else the newest. A Versions folder can keep an older install
+ * whose file is newer (on 2026-12-21 a 0.751 build from a channel rollback outlived the switch back to 0.752,
+ * because a running StudioMCP.exe kept its folder): started, that build hands over to the installer, which
+ * opens the current Studio with a window and none of Tessel's arguments, `--headless` included.
+ */
+export function pickStudioExe(registered: string | undefined, candidates: readonly string[]): string {
+  const key = (file: string): string => path.resolve(file).toLowerCase();
+  const match = registered === undefined ? undefined : candidates.find((candidate) => key(candidate) === key(registered));
+  return match ?? candidates[0];
 }
 
 async function resolveStudioExeAsync(): Promise<string> {
@@ -1285,7 +1417,14 @@ async function resolveStudioExeAsync(): Promise<string> {
   if (candidates.length === 0) {
     throw new Error(`RobloxStudioBeta.exe not found under ${root}. Set ROBLOX_STUDIO_EXE.`);
   }
-  return candidates[0];
+  let registered: string | undefined;
+  try {
+    const exe = registeredClientExe(await runAsync(isWsl() ? 'reg.exe' : 'reg', ['query', STUDIO_INSTALL_KEY, '/v', 'clientExe']));
+    registered = exe === undefined ? undefined : await toWslPathAsync(exe);
+  } catch {
+    // reg answers an error when Roblox's installer registered no Studio: the newest install is then the one.
+  }
+  return pickStudioExe(registered, candidates);
 }
 
 export function listStudioProcesses(): StudioProcessInfo[] {
@@ -1433,6 +1572,21 @@ async function currentBootIdAsync(): Promise<string> {
 }
 
 export function buildStudioLaunchArgs(options: StudioLaunchOptions): string[] {
+  if (options.headless) {
+    // Studio runs headless only with exactly these forms: with `--task EditFile` in front it opens a window.
+    if (options.source === 'published_place') {
+      if (!options.placeId) throw new Error('place_id is required when source="published_place".');
+      return ['-placeId', String(options.placeId), HEADLESS_STUDIO_ARG];
+    }
+    if (options.source !== 'baseplate' && options.source !== 'local_file') {
+      throw new Error('A headless launch opens a place file or a published place: use source="local_file" with local_place_file, source="published_place" with place_id, or source="baseplate". A place revision is not opened headless.');
+    }
+    const file = options.localPlaceFile ?? (options.source === 'baseplate' ? createBaseplatePlaceFile() : undefined);
+    if (!file) throw new Error('local_place_file is required when source="local_file".');
+    // A headless Studio opens an empty place, with no error, when the file is missing.
+    if (!existsSync(file)) throw new Error(`local_place_file does not exist: ${file}`);
+    return ['-localPlaceFile', file, HEADLESS_STUDIO_ARG];
+  }
   switch (options.source) {
     case 'baseplate':
       return ['--task', 'EditFile', '--localPlaceFile', options.localPlaceFile ?? createBaseplatePlaceFile()];
@@ -1463,7 +1617,8 @@ const VINEGAR_STUDIO_WAIT_MS = 20_000;
 function launchedBy(record: Pick<ManagedStudioInstance, 'localPlaceFile' | 'placeId'>, studioProcess: StudioProcessInfo): boolean {
   const commandLine = studioProcess.CommandLine ?? '';
   if (record.localPlaceFile) return commandLine.includes(path.basename(record.localPlaceFile));
-  return record.placeId !== undefined && new RegExp(`--placeId ${record.placeId}(\\s|$)`, 'u').test(commandLine);
+  // A headless launch passes `-placeId`, the others `--placeId`.
+  return record.placeId !== undefined && new RegExp(`--?placeId ${record.placeId}(\\s|$)`, 'u').test(commandLine);
 }
 
 function delay(ms: number): Promise<void> {
@@ -1495,6 +1650,8 @@ export class StudioInstanceManager {
   private cachedSnapshot?: StudioProcessSnapshot;
   private snapshotInFlight?: Promise<StudioProcessSnapshot>;
   private launchQueue: Promise<void> = Promise.resolve();
+  /** Set by the tools, which reach Studio; without it a headless Studio is stopped like any other. */
+  headlessPlaceCloser?: HeadlessPlaceCloser;
 
   constructor(options: StudioInstanceManagerOptions = {}) {
     this.registry = options.registry ?? new ManagedInstanceRegistry(options.registryDir);
@@ -2139,8 +2296,18 @@ export class StudioInstanceManager {
       };
     }
 
+    // A connected headless Studio saves and closes its own place, then exits by itself. A failure there throws
+    // and leaves the process alone: stopping it would lose the edits that were not saved.
+    let exitedByItself = false;
+    let saved: string | undefined;
+    if (isHeadlessLaunch(record) && record.instanceId !== undefined && this.headlessPlaceCloser !== undefined) {
+      saved = await this.headlessPlaceCloser(record.instanceId);
+      exitedByItself = await this.exitedWithin(record, HEADLESS_EXIT_WAIT_MS);
+    }
+
     try {
-      await this.closeProcess(processId, record.nativeProcessStartedAt);
+      // With its place saved and closed, a headless Studio that still runs has nothing left to lose.
+      if (!exitedByItself) await this.closeProcess(processId, record.nativeProcessStartedAt);
     } catch (error) {
       const retry = await this.getProcessSnapshot(true);
       const retryObservation = this.observeRecord(record, retry);
@@ -2180,7 +2347,18 @@ export class StudioInstanceManager {
       status: "closed",
       launchId: record.recordId,
       instanceId: record.instanceId,
+      ...(saved === undefined ? {} : { saved }),
     };
+  }
+
+  /** Whether the record's process stopped running within `timeoutMs`. */
+  private async exitedWithin(record: ManagedStudioInstance, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.observeRecord(record, await this.getProcessSnapshot(true)).status === 'not_running') return true;
+      if (Date.now() >= deadline) return false;
+      await delay(500);
+    }
   }
 
   async closeConnectedInstance(instance: ConnectedStudioInstance): Promise<void> {
@@ -2366,6 +2544,8 @@ export class StudioInstanceManager {
     }
     const processId = record.nativeProcessId ?? record.spawnPid;
     if (!processId) return { status: 'running', observedAt: snapshot.observedAt };
+    // A list taken before this Studio started cannot say that it exited: the launch itself is the newer evidence.
+    if (snapshot.observedAt < record.launchedAt) return { status: 'running', observedAt: record.launchedAt };
     const studioProcess = snapshot.processes.find((candidate) => candidate.Id === processId);
     if (!studioProcess) return { status: 'not_running', observedAt: snapshot.observedAt, reason: 'missing' };
     return this.verifyProcessForRecord(record, studioProcess)

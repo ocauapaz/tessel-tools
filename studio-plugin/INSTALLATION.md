@@ -85,8 +85,9 @@ disables this setting by default.
 
 ## Limits
 
-- Studio's built-in MCP cannot reach the Edit DataModel while a playtest runs.
-  Stop the playtest before an edit operation.
+- While a playtest runs, Tessel reads the Edit DataModel but does not change it:
+  stop the playtest before an edit operation. A Studio older than 0.752 cannot
+  read it either.
 - Breakpoints that Tessel sets stay in the bridge's memory only.
 
 ## Troubleshooting
