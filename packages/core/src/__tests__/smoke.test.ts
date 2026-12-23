@@ -587,6 +587,76 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
     }
   });
 
+  test('manage_instance starts one Studio at a time, and each launch takes the Studio of its own place', async () => {
+    // Two Studios that started together shared one sign-in token: Roblox refused the second and it erased the sign-in (seen live on 2026-12-22).
+    const bridge = new BridgeService();
+    const tools = trackedTools(bridge);
+    const answers: Record<string, unknown> = {
+      'headless:111': { success: true, headless: true },
+      'headless:222': { success: true, headless: true },
+    };
+    jest.spyOn((tools as any).client, 'request').mockImplementation(async (...args: unknown[]) => answers[args[2] as string]);
+    jest.spyOn(tools as any, '_deriveUniverseId').mockResolvedValue(456);
+    const starting: number[] = [];
+    let open = 0;
+    const launch = jest.fn(async (options: any) => {
+      starting.push(++open);
+      return { ...options, recordId: `launch-${options.placeId}`, exe: 'RobloxStudioBeta.exe', args: ['--headless'], launchedAt: Date.now(), state: 'launching' };
+    });
+    (tools as any).instanceManager = {
+      list: () => [], launch, refresh: async (record: unknown) => record, pendingLaunches: async () => [],
+      attachInstanceId: async (record: any, id: string) => { record.instanceId = id; record.state = 'connected'; open -= 1; },
+    };
+    const register = (placeId: number) => bridge.registerInstance({
+      ...READY, pluginSessionId: `s-${placeId}`, physicalSessionId: `s-${placeId}`, instanceId: `headless:${placeId}`, placeId, headless: true,
+    });
+    const request = (placeId: number) => tools.manageInstance({ action: 'launch', source: 'published_place', place_id: placeId, headless: true, timeout_ms: 5000 });
+    const first = request(111);
+    const second = request(222);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(launch).toHaveBeenCalledTimes(1);
+    // Another place's headless Studio connects first: the launch of 111 does not take it.
+    register(222);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(launch).toHaveBeenCalledTimes(1);
+    bridge.unregisterInstance('s-222');
+    register(111);
+    expect(JSON.parse((await first).content[0].text)).toMatchObject({ instance_id: 'headless:111' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    register(222);
+    expect(JSON.parse((await second).content[0].text)).toMatchObject({ instance_id: 'headless:222' });
+    expect(starting).toEqual([1, 1]);
+  });
+
+  test('manage_instance does not open a place file a Studio it launched still has open', async () => {
+    const tools = trackedTools(new BridgeService());
+    const launch = jest.fn();
+    const held = { source: 'local_file', localPlaceFile: path.resolve('Alpha.rbxl'), args: ['--headless'], state: 'connected' };
+    (tools as any).instanceManager = { list: () => [held], launch, refresh: async (record: unknown) => record };
+    const answer = await tools.manageInstance({ action: 'launch', source: 'local_file', local_place_file: path.resolve('alpha.rbxl'), headless: true });
+    expect(JSON.parse(answer.content[0].text)).toMatchObject({ error: 'Place file is already open.' });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  test('a headless launch of a file takes only the headless Studio that opened that file', async () => {
+    const tools = trackedTools(new BridgeService());
+    const taken = (tools as unknown as {
+      _launchedSession(record: Record<string, unknown>, instance: typeof READY): Promise<boolean>;
+    })._launchedSession.bind(tools);
+    const record = { source: 'local_file', localPlaceFile: path.join('E:', 'games', 'Alpha.rbxl'), args: ['--headless'] };
+    const answered = jest.spyOn((tools as any).client, 'request');
+    for (const [answer, expected] of [
+      [{ headless: true, file: 'alpha.rbxl' }, true],
+      [{ headless: true, file: 'Beta.rbxl' }, false],
+      [{ headless: false, file: 'Alpha.rbxl' }, false],
+      // A Studio that does not say its file: launches run one at a time, so it is this one's.
+      [{ headless: true }, true],
+    ] as const) {
+      answered.mockResolvedValue(answer);
+      expect(await taken(record, READY)).toBe(expected);
+    }
+  });
+
   test('manage_instance allows launching an explicit past revision for an already connected place', async () => {
     const bridge = new BridgeService();
     const tools = trackedTools(bridge);

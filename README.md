@@ -69,6 +69,87 @@ Options:
 `packages/robloxstudio-mcp/dist/index.js` starts the same server with the Studio
 tools only.
 
+## How long each tool takes
+
+The time from the request to the whole answer, as the MCP client sees it. p50 is
+the middle call; 9 of 10 calls are faster than p90. Your computer and your project
+change the numbers.
+
+### Code tools
+
+Version 3.2.0 in this repository (282 files), 12 to 187 calls each, on a busy
+Ryzen 5 5600G with Windows 11 and Node.js 24.
+
+| Call | p50 | p90 |
+|---|---|---|
+| `shell`: `echo ok` | 0.6 ms | 1.2 ms |
+| `read_file`: 40 lines | 1.5 ms | 3.5 ms |
+| `read_file`: 1,000 lines | 4.2 ms | 6.5 ms |
+| `write_file`: 200 lines | 5.8 ms | 8.5 ms |
+| `edit_file`: one replacement | 6.7 ms | 8.8 ms |
+| `shell`: a PowerShell cmdlet | 39 ms | 43 ms |
+| `shell`: `git log -1` | 86 ms | 90 ms |
+| `code_map`: find a name | 93 ms | 123 ms |
+| `git`: `log` | 95 ms | 107 ms |
+| `code_map`: outline a file | 97 ms | 107 ms |
+| `git`: `status` | 115 ms | 135 ms |
+| `shell`: `node -e "1"` | 134 ms | 197 ms |
+| `search_code`: one folder | 155 ms | 176 ms |
+| `search_code`: the whole repository | 158 ms | 173 ms |
+| `shell`: `git status; git log; git diff` | 222 ms | 227 ms |
+
+In a repository of 15,000 files:
+
+| Call | p50 | p90 |
+|---|---|---|
+| `search_code`: one folder | 135 ms | 156 ms |
+| `git`: `status` | 290 ms | 399 ms |
+| `code_map`: find a name | 540 ms | 1.0 s |
+| `search_code`: the whole repository | 1.6 s | 1.8 s |
+
+- Give `search_code` a `path` in a large repository: it is about 12 times faster.
+- The server takes 1 to 2 seconds to start, once per session.
+- On Windows a few PowerShells wait ready for `shell`. Many PowerShell commands with
+  no pause between them use those up, and the next one waits for a new PowerShell
+  (about 0.8 s).
+
+### Studio tools
+
+About 12,600 successful calls in real use through the Tessel app, which drives
+Studio with the same tools (13 to 23 December 2026). Only tools with 40 calls or
+more are listed.
+
+| Tool | p50 | p90 |
+|---|---|---|
+| `get_roblox_docs` | 10 ms | 59 ms |
+| `get_script_source` | 36 ms | 77 ms |
+| `get_project_structure` | 40 ms | 94 ms |
+| `execute_luau` | 42 ms | 2.8 s |
+| `get_instance_properties` | 44 ms | 86 ms |
+| `selection` | 45 ms | 60 ms |
+| `build_instances` | 52 ms | 2.6 s |
+| `set_properties` | 53 ms | 2.8 s |
+| `get_runtime_logs` | 60 ms | 107 ms |
+| `inspect_ui` | 75 ms | 363 ms |
+| `grep_scripts` | 82 ms | 211 ms |
+| `get_simulation_state` | 82 ms | 201 ms |
+| `search_objects` | 84 ms | 167 ms |
+| `set_script_source` | 130 ms | 204 ms |
+| `simulate_keyboard_input` | 157 ms | 763 ms |
+| `get_place_info` | 248 ms | 412 ms |
+| `eval_server_runtime` | 389 ms | 15 s |
+| `search_assets` | 483 ms | 617 ms |
+| `simulate_mouse_input` | 565 ms | 667 ms |
+| `interact_ui` | 569 ms | 647 ms |
+| `eval_client_runtime` | 667 ms | 3.7 s |
+| `capture_screenshot` (Studio with a window) | 1.6 s | 2.9 s |
+| `solo_playtest` | 4.7 s | 10 s |
+| `manage_instance` | 11 s | 24 s |
+
+The time of `execute_luau`, `eval_server_runtime` and `eval_client_runtime` holds the
+time your own code runs or waits. `solo_playtest` and `manage_instance` wait for
+Studio to start a playtest or open a place.
+
 ## Safety
 
 - The file tools reach only the root folder, also through links, and never

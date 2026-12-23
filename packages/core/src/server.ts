@@ -1,4 +1,4 @@
-import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import http from 'http';
 import { createHttpServer, listenWithRetry, TOOL_HANDLERS } from './http-server.js';
 import type { HttpSecurityOptions, RobloxStudioHttpApp } from './http-server.js';
@@ -9,6 +9,7 @@ import { ProxyBridgeService } from './proxy-bridge-service.js';
 import type { ToolDefinition } from './tools/definitions.js';
 import type { PluginVariant } from './studio-plugins-folder.js';
 import { createToolServer } from './mcp-runtime.js';
+import { stdioLane } from './stdio-lane.js';
 import { RojoProxyState } from './rojo/primary-client.js';
 
 /** The bridge port when ROBLOX_STUDIO_PORT is unset. Roqer's is 58741, and Tessel runs next to it. */
@@ -193,6 +194,7 @@ export class RobloxStudioMCPServer {
     if (clash !== undefined) throw new Error(`The extra tool ${clash} has the name of a Studio tool.`);
     const servedConfig = extra ? { ...this.config, tools: [...this.config.tools, ...extra.definitions] } : this.config;
     const servedNames = new Set([...this.allowedToolNames, ...extraNames]);
+    const lane = extra && stdioLane({ input: process.stdin, output: process.stdout, definitions: extra.definitions, call: extra.call });
     const stdioHandle = serveStdio(
       (context) => createToolServer({
         config: servedConfig,
@@ -206,7 +208,7 @@ export class RobloxStudioMCPServer {
           return handler(tools, args);
         },
       }),
-      { onerror: (error) => console.error('[mcp:stdio]', error) },
+      { onerror: (error) => console.error('[mcp:stdio]', error), ...(lane ? { transport: new StdioServerTransport(lane, process.stdout) } : {}) },
     );
     console.error(`${this.config.name} v${this.config.version} running on stdio`);
 

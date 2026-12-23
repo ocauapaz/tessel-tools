@@ -229,6 +229,17 @@ export function identityLuau(createAnon: boolean): string {
   ].join('\n');
 }
 
+/**
+ * Gives an unpublished place a new `__TesselPlaceId`: a copy of a place file carries the id saved in it, and two
+ * open Studios cannot share one.
+ */
+export const NEW_ANON_LUAU = [
+  '-- tessel-copy',
+  'local storage = game:GetService("ServerStorage")',
+  'storage:SetAttribute("__TesselPlaceId", game:GetService("HttpService"):GenerateGUID(false))',
+  'return "{}"',
+].join('\n');
+
 export interface PlaceIdentity {
   placeId: number;
   name: string;
@@ -280,6 +291,7 @@ interface DataModelSession {
 interface StudioRecord {
   id: string;
   name?: string;
+  file?: string;
   state: StudioState;
   lastPlayStartAt?: number;
   lastPlayModeError?: string;
@@ -313,6 +325,8 @@ export class NativeStudioTransport {
    * first is logged.
    */
   private readonly readFailures = new Map<string, number>();
+  /** The headless Studios whose place is closing for a request: a poll keeps their sessions until that request is answered. */
+  private readonly closing = new Set<string>();
   /** The reads that wait for Studio, by the same key: a later poll sends none of them again. */
   private readonly reading = new Set<string>();
   private readonly unsubscribe: () => void;
@@ -485,6 +499,7 @@ export class NativeStudioTransport {
     const record = this.studios.get(studio.id) ?? { id: studio.id, state };
     record.state = state;
     if (studio.name !== undefined) record.name = studio.name;
+    record.file = studio.file;
     this.studios.set(studio.id, record);
 
     const present = new Set(state.dataModels);
@@ -576,6 +591,12 @@ export class NativeStudioTransport {
     });
     if (!result.ok) {
       this.options.log?.(`[studio-native] ${studioId}/${type}: ${result.error.message}`);
+      // A headless Studio of a copied file: the next poll registers it under the id it gets here.
+      const taken = [...this.sessions.values()].some((other) => other.studioId !== studioId && other.type === 'Edit' && other.instanceId === instanceId);
+      if (headless && type === 'Edit' && identity.placeId === 0 && taken) {
+        const renamed = await this.read(client, key, studioId, 'execute_luau', { datamodel_type: type, code: NEW_ANON_LUAU });
+        if (renamed?.isError === true) this.options.log?.(`[studio-native] ${key}: the copied place kept its id: ${renamed.text.slice(0, 200)}`);
+      }
       return;
     }
     const session: DataModelSession = existing ?? {
@@ -643,7 +664,7 @@ export class NativeStudioTransport {
   }
 
   private drop(session: DataModelSession): void {
-    if (this.sessions.get(session.sessionId) !== session) return;
+    if (this.sessions.get(session.sessionId) !== session || (this.closing.has(session.studioId) && !this.closed)) return;
     this.sessions.delete(session.sessionId);
     this.options.bridge.setDeliveryActive(session.sessionId, session.claimOwner, false);
     this.options.bridge.releaseDeliveryClaims(session.claimOwner);
@@ -691,7 +712,9 @@ export class NativeStudioTransport {
       if (endpoint === '/api/runtime-peer-report') return this.peerReport(studio);
       if (endpoint === '/api/start-playtest' && data.mode === 'play') return this.startPlay(client, session, studio, data);
       if (endpoint === '/api/stop-playtest') return this.stopPlay(client, session, studio);
-      if (endpoint === '/api/headless-session') return { success: true, headless: studio?.state.headless === true };
+      if (endpoint === '/api/headless-session') {
+        return { success: true, headless: studio?.state.headless === true, ...(studio?.file === undefined ? {} : { file: studio.file }) };
+      }
       if (endpoint === '/api/close-headless-place') return this.closeHeadlessPlace(client, session, studio);
       if (studio !== undefined && !studio.state.dataModels.includes('Edit')) return { error: EDIT_UNREACHABLE };
       if (studio !== undefined && studio.state.mode !== 'Edit') {
@@ -768,7 +791,9 @@ export class NativeStudioTransport {
     if (saved.isError || !SAVED_STATUS.test(saved.text)) {
       return { error: `The headless Studio did not save its place, so the place stays open: ${saved.text.slice(0, 400)}` };
     }
-    const closed = await client.callTool('close_place', { studio_id: session.studioId }, options);
+    this.closing.add(session.studioId);
+    const closed = await client.callTool('close_place', { studio_id: session.studioId }, options)
+      .finally(() => this.closing.delete(session.studioId));
     if (closed.isError) return { error: `The headless Studio saved its place but did not close it: ${closed.text}` };
     return { success: true, saved: SAVED_STATUS.exec(saved.text)?.[1] ?? "" };
   }

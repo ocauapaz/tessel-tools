@@ -122,6 +122,8 @@ function asStructuredObject(value: unknown): Record<string, unknown> | undefined
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  // Most answers are plain text: the error JSON.parse makes for one costs more than this look.
+  if (!/^\s*\{/.test(text)) return undefined;
   try {
     return asStructuredObject(JSON.parse(text));
   } catch {
@@ -320,6 +322,23 @@ export function serverInstructions(definitions: readonly ToolDefinition[]): stri
   return instructions.join(' ');
 }
 
+/** A tool's answer as the client gets it; an error the tool throws is an answer too. */
+export async function runTool(
+  call: (name: string, args: Record<string, unknown>) => Promise<unknown>,
+  name: string,
+  args: Record<string, unknown>,
+  era: ProtocolEra,
+): Promise<CallToolResult> {
+  try {
+    return normalizeToolResult(await call(name, args), era);
+  } catch (error) {
+    return normalizeToolResult({
+      content: [{ type: 'text', text: JSON.stringify(publicToolErrorBody(name, error)) }],
+      isError: true,
+    }, era);
+  }
+}
+
 export function createToolServer(options: McpRuntimeOptions): McpServer {
   const definitions = options.config.tools.filter(
     (definition) => !options.allowedTools || options.allowedTools.has(definition.name),
@@ -347,15 +366,7 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
         annotations: publicDefinition.annotations,
       },
       async (args) => {
-        try {
-          const raw = await options.invoke(options.getTools(), definition.name, args as Record<string, unknown>);
-          return normalizeToolResult(raw, options.era);
-        } catch (error) {
-          return normalizeToolResult({
-            content: [{ type: 'text', text: JSON.stringify(publicToolErrorBody(definition.name, error)) }],
-            isError: true,
-          }, options.era);
-        }
+        return runTool((name, given) => options.invoke(options.getTools(), name, given), definition.name, args as Record<string, unknown>, options.era);
       },
     );
   }

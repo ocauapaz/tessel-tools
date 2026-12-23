@@ -1,10 +1,11 @@
-import { promises as fs, statSync } from 'node:fs';
+import { promises as fs, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import type { ToolDefinition } from '../tools/definitions.js';
 import { createCodeMap, findSymbols, gitFiles, mapOverview, outlinePath, type CodeMap, type FileLister } from './code-map.js';
 import { commandHost, forbiddenCommand } from './command-rules.js';
-import { runShell, shellResultText, SHELL_DEFAULT_TIMEOUT_SECONDS, SHELL_MAX_TIMEOUT_SECONDS, middleCut } from './shell.js';
+import { createSearchClient, installedSearchProgram, tooWideToIndex, type SearchProgram } from './search-program.js';
+import { runShell, warmShell, shellResultText, SHELL_DEFAULT_TIMEOUT_SECONDS, SHELL_MAX_TIMEOUT_SECONDS, middleCut } from './shell.js';
 import { createWorkspace, PathRefused, writeWhole, type Workspace } from './workspace.js';
 
 /**
@@ -18,6 +19,8 @@ export interface CodeToolsOptions {
   root?: string;
   /** Whether the `shell` tool is offered. */
   shell?: boolean;
+  /** The search program `search_code` uses in a git checkout; the installed one when left out, git grep when null. */
+  searchProgram?: SearchProgram | null;
 }
 
 export interface CodeTools {
@@ -243,6 +246,14 @@ export function applyReplacements(original: string, replacements: readonly Repla
   return { text: current, firstLine };
 }
 
+/** A search's output, cut to `SEARCH_MAX_LINES` and `TEXT_LIMIT`; a CRLF file's lines lose their carriage return. */
+function searchText(output: string): string {
+  const lines = output.replace(/\r?\n?$/, '').split(/\r?\n/);
+  const kept = lines.slice(0, SEARCH_MAX_LINES);
+  const more = lines.length > kept.length ? [`[${lines.length - kept.length} more lines: narrow the path or the pattern, or ask for files.]`] : [];
+  return middleCut([...kept, ...more].join('\n'), TEXT_LIMIT);
+}
+
 function walkLister(root: string): FileLister {
   return async () => {
     const files: string[] = [];
@@ -273,6 +284,8 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     inRepo ??= workspace.git(['rev-parse', '--is-inside-work-tree']).then((result) => result.code === 0 && result.stdout.trim() === 'true', () => false);
     return inRepo;
   };
+  const program = options.searchProgram === undefined ? installedSearchProgram() : options.searchProgram;
+  const fastSearch = program === null || tooWideToIndex(workspace.root) ? undefined : createSearchClient(program, workspace.root);
   let map: Promise<CodeMap> | undefined;
   const codeMap = (): Promise<CodeMap> => {
     map ??= isRepo().then((repo) => createCodeMap(workspace.root, repo ? gitFiles(workspace.git) : walkLister(workspace.root)));
@@ -283,11 +296,12 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     const file = await workspace.resolve(requiredString(args, 'path'));
     const start = optionalInteger(args, 'start_line', 1, Number.MAX_SAFE_INTEGER) ?? 1;
     const count = optionalInteger(args, 'line_count', 1, READ_MAX_LINES) ?? READ_DEFAULT_LINES;
-    const stat = await fs.stat(file).catch(() => undefined);
+    // In this thread: each trip to Node's file threads and back costs more than the read.
+    const stat = statSync(file, { throwIfNoEntry: false });
     if (stat === undefined) return refused(`${workspace.show(file)} does not exist.`);
     if (stat.isDirectory()) return refused(`${workspace.show(file)} is a folder: list it with code_map {path} or search_code.`);
     if (stat.size > READ_MAX_BYTES) return refused(`${workspace.show(file)} is ${stat.size} bytes, more than a read takes.`);
-    const bytes = await fs.readFile(file);
+    const bytes = readFileSync(file);
     if (bytes.subarray(0, 8000).includes(0)) return refused(`${workspace.show(file)} is a binary file.`);
     const lines = bytes.toString('utf8').split(/\r?\n/);
     if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
@@ -307,27 +321,36 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     const context = optionalInteger(args, 'context', 0, 5);
     const output = optionalString(args, 'output') ?? 'lines';
     if (!['lines', 'count', 'files'].includes(output)) return refused('output must be lines, count or files.');
+    const none = `No match for ${pattern}${where ? ` in ${where}` : ''}.`;
     const pathspecs: string[] = [];
+    let scope: { path?: string; glob?: string } | undefined = {};
     if (where !== undefined && where.trim() !== '') {
       if (/[*?[]/.test(where)) {
         if (where.includes('..')) return refused(`${where} leaves the root folder.`);
         pathspecs.push(`:(glob)${where}`);
+        // A glob with no slash names files of the root folder here, and files at any depth in the program.
+        scope = where.includes('/') ? { glob: where } : undefined;
       } else {
-        pathspecs.push(`:(literal)${workspace.show(await workspace.resolve(where))}`);
+        const shown = workspace.show(await workspace.resolve(where));
+        pathspecs.push(`:(literal)${shown}`);
+        scope = { path: shown };
       }
     }
     const repo = await isRepo();
-    const shape = output === 'count' ? ['-c'] : output === 'files' ? ['-l'] : ['-n', ...(context ? [`-C${context}`] : [])];
+    // Only in a checkout: outside one, git grep reads the files the ignore files name too.
+    if (repo && fastSearch !== undefined && scope !== undefined) {
+      const found = await fastSearch({ pattern, ...scope, output, ...(context ? { context } : {}), ignore_case: args.ignore_case === true });
+      if (found.isError) return refused(`The search failed: ${found.text}`);
+      return text(found.text === 'No match.' ? none : searchText(found.text));
+    }
+    const shape = output === 'count' ? ['-c'] : output === 'files' ? ['-l'] : ['-n', '--heading', '--break', ...(context ? [`-C${context}`] : [])];
     // --no-recurse-submodules: a submodule.recurse=true in the user's git config refuses --untracked.
     const base = ['grep', ...(repo ? ['--untracked', '--no-recurse-submodules'] : ['--no-index']), '--no-color', '-I', ...(args.ignore_case === true ? ['-i'] : []), ...shape];
     let result = await workspace.git([...base, '-P', '-e', pattern, '--', ...pathspecs]);
     if (result.code > 1 && /PCRE|perl/i.test(result.stderr)) result = await workspace.git([...base, '-E', '-e', pattern, '--', ...pathspecs]);
-    if (result.code === 1 && result.stderr.trim() === '') return text(`No match for ${pattern}${where ? ` in ${where}` : ''}.`);
+    if (result.code === 1 && result.stderr.trim() === '') return text(none);
     if (result.code !== 0) return refused(`git grep failed: ${result.stderr.trim()}`);
-    const lines = result.stdout.replace(/\n$/, '').split('\n');
-    const kept = lines.slice(0, SEARCH_MAX_LINES);
-    const more = lines.length > kept.length ? [`[${lines.length - kept.length} more lines: narrow the path or the pattern, or ask for files.]`] : [];
-    return text(middleCut([...kept, ...more].join('\n'), TEXT_LIMIT));
+    return text(searchText(result.stdout));
   }
 
   async function mapCode(args: Record<string, unknown>): Promise<CodeToolResult> {
@@ -411,8 +434,7 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     const cwd = where === undefined || where.trim() === '' ? workspace.root : path.resolve(workspace.root, where);
     const forbidden = forbiddenCommand(command, process.platform, commandHost(cwd));
     if (forbidden !== null) return refused(forbidden);
-    const folder = await fs.stat(cwd).catch(() => undefined);
-    if (folder === undefined || !folder.isDirectory()) return refused(`${cwd} is not a folder.`);
+    if (statSync(cwd, { throwIfNoEntry: false })?.isDirectory() !== true) return refused(`${cwd} is not a folder.`);
     const timeout = optionalInteger(args, 'timeout_seconds', 1, SHELL_MAX_TIMEOUT_SECONDS) ?? SHELL_DEFAULT_TIMEOUT_SECONDS;
     const result = await runShell(command, cwd, timeout);
     const answer = shellResultText(result);
@@ -440,6 +462,9 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
       } catch (error) {
         if (error instanceof PathRefused) return refused(error.message);
         return refused(`${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        // At any code tool, not at the server's start: a server used only for Studio starts no PowerShell.
+        if (shellOn) warmShell();
       }
     },
   };

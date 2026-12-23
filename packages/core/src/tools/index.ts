@@ -344,7 +344,13 @@ const NOT_HEADLESS_STUDIO =
   'build 0.752.400.7521754 or later): a Studio on another channel ignores --headless and opens a window with no place. ' +
   'A Studio that exited at once may have handed over to Roblox\'s installer for an update: the installer then opens ' +
   'the updated Studio with a window and no place, a process Tessel did not start and does not stop. ' +
+  'It also exits at once when no user is signed in to Studio: the user then opens Studio with a window, signs in, and launches again. ' +
   'Tessel stopped the Studio it launched, if it still ran.';
+
+type TextResult = { content: { type: string; text: string }[] };
+
+/** How long a launch waits for the Studio launched before it, and how long one that nobody waits for holds the next. */
+const LAUNCH_TURN_MS = 60_000;
 
 /** How long a timed-out playtest start waits for the edit plugin to say why. */
 const RUNTIME_PEER_REPORT_TIMEOUT_MS = 5000;
@@ -1195,6 +1201,8 @@ export class RobloxStudioTools {
   private cookieClient: RobloxCookieClient;
   private instanceManager: StudioInstanceManager;
   private managedConnectionAssociations: Promise<void> = Promise.resolve();
+  /** Settles once the last Studio launched has connected or failed: see `_oneLaunchAtATime`. */
+  private studioStarting: Promise<void> = Promise.resolve();
 
   /** `--rojo-project`/TESSEL_ROJO_PROJECT: links the resolved place to this project lazily, on first use. */
   private readonly localRojoScope: RojoClientScope;
@@ -4507,12 +4515,24 @@ export class RobloxStudioTools {
     );
   }
 
+  /** Whether a Studio this server launched still has this place file open. */
+  private async _isPlaceFileOpen(file: string): Promise<boolean> {
+    const wanted = path.resolve(file).toLowerCase();
+    return (await this.instanceManager.list()).some((record) =>
+      record.closedAt === undefined &&
+      record.processObservationStatus !== 'not_running' &&
+      record.source === 'local_file' &&
+      record.localPlaceFile !== undefined &&
+      path.resolve(record.localPlaceFile).toLowerCase() === wanted,
+    );
+  }
+
   private _matchesManagedLaunch(record: ManagedStudioInstance, instance: PublicPluginInstance): boolean {
-    // A headless Studio names its place "Game", not the file: `_launchedSession` asks the session itself.
-    if (isHeadlessLaunch(record)) return true;
     if (record.source === 'published_place') {
       return record.placeId !== undefined && instance.placeId === record.placeId;
     }
+    // A headless Studio names its place "Game", not the file: `_launchedSession` asks the session itself.
+    if (isHeadlessLaunch(record)) return true;
     if ((record.source === 'baseplate' || record.source === 'local_file') && record.localPlaceFile) {
       const expectedName = path.basename(record.localPlaceFile);
       return instance.placeName === expectedName || instance.dataModelName === expectedName;
@@ -4525,11 +4545,54 @@ export class RobloxStudioTools {
     instanceManager: StudioInstanceManager,
   ): Promise<void> {
     if (instance.role !== 'edit') return;
-    const candidate = (await instanceManager.pendingLaunches())
+    const candidates = (await instanceManager.pendingLaunches())
       .filter((record) => instance.connectedAt >= record.launchedAt - 1000)
       .filter((record) => this._matchesManagedLaunch(record, instance))
-      .sort((a, b) => a.launchedAt - b.launchedAt)[0];
-    if (candidate && await this._launchedSession(candidate, instance)) await instanceManager.attachInstanceId(candidate, instance.instanceId);
+      .sort((a, b) => a.launchedAt - b.launchedAt);
+    for (const candidate of candidates) {
+      if (!await this._launchedSession(candidate, instance)) continue;
+      await instanceManager.attachInstanceId(candidate, instance.instanceId);
+      return;
+    }
+  }
+
+  /**
+   * Runs one Studio launch at a time, until that Studio connected, failed or timed out. Two Studios that start
+   * together both renew the one Roblox sign-in saved on this computer: Roblox refuses the second, and that Studio
+   * then erases the sign-in, so no headless Studio starts until the user signs in again (seen live on 2026-12-22).
+   * It also keeps two chats from opening the same place at once, and one launch from taking the other's Studio.
+   */
+  private async _oneLaunchAtATime(launch: (started: (record: ManagedStudioInstance) => void) => Promise<TextResult>): Promise<TextResult> {
+    const previous = this.studioStarting;
+    let release!: () => void;
+    const turn = new Promise<void>((resolve) => { release = resolve; });
+    this.studioStarting = previous.then(() => turn);
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), LAUNCH_TURN_MS); });
+    const waited = await Promise.race([previous, late]);
+    clearTimeout(timer);
+    if (waited === 'late') {
+      release();
+      return this._textResult({
+        error: 'Another Studio is still starting, and two that start together sign the user out of Studio. Nothing was launched: launch again once it has connected.',
+      });
+    }
+    let record: ManagedStudioInstance | undefined;
+    try {
+      return await launch((started) => { record = started; });
+    } finally {
+      void this._studioSettled(record)
+        .catch((error: unknown) => console.warn(`[robloxstudio-mcp] a launched Studio could not be watched: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(release);
+    }
+  }
+
+  /** Waits for a launch nobody waits for (`wait_for_connection: false`) to connect or fail, for at most LAUNCH_TURN_MS. */
+  private async _studioSettled(record: ManagedStudioInstance | undefined): Promise<void> {
+    while (record?.state === 'launching' && record.closedAt === undefined && Date.now() - record.launchedAt < LAUNCH_TURN_MS) {
+      await new Promise<void>((resolve) => { setTimeout(resolve, 500).unref(); });
+      await this.instanceManager.refresh(record);
+    }
   }
 
   private _deriveUniverseId(placeId: number): Promise<number> {
@@ -4577,13 +4640,16 @@ export class RobloxStudioTools {
 
   /**
    * Whether a connected Edit session is the one this launch started. A headless launch takes only a session
-   * that Studio itself reports as headless: a Studio that ignored `--headless` and opened a window is not it.
+   * that Studio itself reports as headless: a Studio that ignored `--headless` and opened a window is not it. Nor is
+   * one that opened another file, which the user or another program started meanwhile.
    */
   private async _launchedSession(record: ManagedStudioInstance, instance: PublicPluginInstance): Promise<boolean> {
     if (!isHeadlessLaunch(record)) return true;
     try {
-      const answer = await this.client.request('/api/headless-session', {}, instance.instanceId, 'edit', HEADLESS_SESSION_TIMEOUT_MS) as { headless?: unknown };
-      return answer?.headless === true;
+      const answer = await this.client.request('/api/headless-session', {}, instance.instanceId, 'edit', HEADLESS_SESSION_TIMEOUT_MS) as { headless?: unknown; file?: unknown };
+      if (answer?.headless !== true) return false;
+      if (record.source === 'published_place' || record.localPlaceFile === undefined || typeof answer.file !== 'string') return true;
+      return path.basename(record.localPlaceFile).toLowerCase() === path.basename(answer.file).toLowerCase();
     } catch {
       // A session that does not answer is not proven headless; the launch keeps looking and its timeout reports it.
       return false;
@@ -4905,6 +4971,27 @@ export class RobloxStudioTools {
       throw new Error('headless and require_process_identity do not go together: a headless launch waits for its own session.');
     }
 
+    return this._oneLaunchAtATime((started) => this._launchStudio(
+      request, { launchSource, placeId, placeVersion, localPlaceFile, studioWorkingDirectory, headless }, started,
+    ));
+  }
+
+  /** The launch itself, once `manageInstance` has checked what it was asked and it has its turn. */
+  private async _launchStudio(
+    request: Record<string, unknown>,
+    launch: {
+      launchSource: StudioLaunchSource; placeId: number | undefined; placeVersion: number | undefined;
+      localPlaceFile: string | undefined; studioWorkingDirectory: string | undefined; headless: boolean;
+    },
+    started: (record: ManagedStudioInstance) => void,
+  ): Promise<TextResult> {
+    const { launchSource, placeId, placeVersion, localPlaceFile, studioWorkingDirectory, headless } = launch;
+    if (launchSource === 'local_file' && localPlaceFile !== undefined && await this._isPlaceFileOpen(localPlaceFile)) {
+      return this._textResult({
+        error: 'Place file is already open.',
+        message: `A Studio this server launched has ${localPlaceFile} open, and the last one to save would overwrite the other's work. Use that instance, close it, or open a copy of the file.`,
+      });
+    }
     if (launchSource === 'published_place' && placeId !== undefined && await this._isLatestPublishedPlaceOpen(placeId)) {
       return this._textResult({
         error: 'Place is already open.',
@@ -4934,6 +5021,7 @@ export class RobloxStudioTools {
       ...(requireProcessIdentity ? { requireProcessIdentity: true } : {}),
       ...(headless ? { headless: true } : {}),
     });
+    started(record);
 
     if (!waitForConnection) {
       return this._textResult({

@@ -51,13 +51,18 @@ class FakeStudio implements BuiltinClient {
   editDuringPlay = false;
   saveFails = false;
   saveStatus = 'Saved';
+  /** What happens after close_place closed the place and before its answer arrives, as a poll that sees it closed. */
+  whileClosing: (() => Promise<void>) | undefined;
+  placeClosed = false;
   anon: string | undefined = 'guid-1';
+  /** The place file, as the built-in lists it for a Studio that opened one. */
+  file: string | undefined;
   handler: (endpoint: string, body: unknown, type: string) => unknown = () => ({ success: true });
 
   toolNames = () => ['execute_luau', 'get_studio_state', 'start_stop_play'];
 
   async listStudios(): Promise<BuiltinStudio[]> {
-    return [{ id: 'studio-a', name: 'Place1' }];
+    return [{ id: 'studio-a', name: 'Place1', ...(this.file === undefined ? {} : { file: this.file }) }];
   }
 
   /** The calls that carried this kind of Luau. */
@@ -75,6 +80,11 @@ class FakeStudio implements BuiltinClient {
 
   async callTool(name: string, args: Record<string, unknown>): Promise<BuiltinToolResult> {
     this.calls.push({ name, args });
+    if (name === 'close_place') {
+      this.placeClosed = true;
+      await this.whileClosing?.();
+    }
+    if (name === 'get_studio_state' && this.placeClosed) return { text: 'Place is not open', isError: true };
     if (name === 'get_studio_state') {
       const window = this.headless ? '- This is a headless session: the place has no window.\n' : '';
       const edit = this.editDuringPlay && this.mode !== 'Edit' ? '- Edit is also available during this playtest to tools whose description says so\n' : '';
@@ -342,6 +352,18 @@ describe('NativeStudioTransport', () => {
     transport.close();
   });
 
+  it('answers the close of a headless place that a poll saw closed first, then lets its session go', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.placeId = 99;
+    studio.headless = true;
+    await transport.tick();
+    studio.whileClosing = () => transport.tick();
+    expect(await bridge.sendRequest('/api/close-headless-place', {}, 'headless:99', 'edit')).toEqual({ success: true, saved: 'Saved' });
+    await transport.tick();
+    expect(bridge.getInstances()).toEqual([]);
+    transport.close();
+  });
+
   it('tells a headless Studio from one with a window, and saves before it closes a headless place', async () => {
     const { bridge, transport, studio } = setup();
     studio.placeId = 99;
@@ -369,6 +391,38 @@ describe('NativeStudioTransport', () => {
     studio.saveStatus = 'Saved';
     expect(await bridge.sendRequest('/api/close-headless-place', {}, 'place:99', 'edit')).toEqual({ success: true, saved: 'Saved' });
     expect(names()).toEqual(['save_place', 'save_place', 'save_place', 'close_place']);
+    transport.close();
+  });
+
+  it('says which file a headless Studio opened', async () => {
+    const { bridge, transport, studio } = setup();
+    studio.headless = true;
+    studio.file = 'game-a.rbxl';
+    await transport.tick();
+    expect(await bridge.sendRequest('/api/headless-session', {}, 'anon:guid-1', 'edit')).toEqual({ success: true, headless: true, file: 'game-a.rbxl' });
+    transport.close();
+  });
+
+  it('gives a headless copy of an open place file an id of its own, so both are reached', async () => {
+    // The place id is saved in the file, so a copy carries the id of the place it was copied from.
+    const ids = new Map([['studio-a', 'guid-1'], ['studio-b', 'guid-1']]);
+    const studio = new FakeStudio();
+    studio.headless = true;
+    const callTool = studio.callTool.bind(studio);
+    studio.listStudios = async () => [...ids.keys()].map((id) => ({ id, name: 'Game' }));
+    studio.callTool = async (name, args) => {
+      const id = String(args.studio_id);
+      if (String(args.code).includes('GenerateGUID') && String(args.code).startsWith('-- tessel-copy')) {
+        ids.set(id, 'guid-2');
+        return { text: '{}', isError: false };
+      }
+      studio.anon = ids.get(id);
+      return callTool(name, args);
+    };
+    const { bridge, transport } = setup(studio);
+    await transport.tick();
+    await transport.tick();
+    expect(bridge.getPublicInstances().map((instance) => instance.instanceId).sort()).toEqual(['anon:guid-1', 'anon:guid-2']);
     transport.close();
   });
 

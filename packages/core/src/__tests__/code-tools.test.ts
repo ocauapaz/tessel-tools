@@ -3,7 +3,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
+import { installedSearchProgram } from '../code-tools/search-program.js';
+import { disposeShells } from '../code-tools/shell.js';
 import { applyReplacements, createCodeTools, forTheseTools, type CodeTools } from '../code-tools/tools.js';
+
+const windowsTest = process.platform === 'win32' ? test : test.skip;
 
 const answer = (result: { content: Array<{ text: string }>; isError?: boolean }): string => result.content.map((block) => block.text).join('\n');
 
@@ -22,8 +26,10 @@ describe('code tools', () => {
     tools = createCodeTools({ root });
   });
 
-  afterAll(() => {
-    fs.rmSync(root, { recursive: true, force: true });
+  afterAll(async () => {
+    disposeShells();
+    // The shell answers before its PowerShell has exited, which holds the folder some 50 ms more. rmSync does not retry that.
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   test('offers the file, git and shell tools, and leaves the shell out on request', () => {
@@ -52,6 +58,26 @@ describe('code tools', () => {
     const git = await tools.call('write_file', { path: '.git/config', content: 'x' });
     expect(git.isError).toBe(true);
     expect(answer(git)).toMatch(/inside \.git/);
+  });
+
+  test('a link inside the root is followed only while it stays inside', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'code-tools-outside-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+      fs.mkdirSync(path.join(root, 'links'));
+      fs.symlinkSync(outside, path.join(root, 'links', 'out'), 'junction');
+      fs.symlinkSync(path.join(root, 'src'), path.join(root, 'links', 'in'), 'junction');
+      for (const target of ['links/out/secret.txt', 'links/out/new/file.txt', 'links/out']) {
+        const read = await tools.call('read_file', { path: target });
+        expect([target, read.isError, answer(read)]).toEqual([target, true, expect.stringContaining('leads outside the root folder through a link')]);
+      }
+      expect((await tools.call('write_file', { path: 'links/out/new.txt', content: 'x' })).isError).toBe(true);
+      expect(fs.readdirSync(outside)).toEqual(['secret.txt']);
+      expect(answer(await tools.call('read_file', { path: 'links/in/Shop.luau' }))).toMatch(/^links\/in\/Shop\.luau: lines 1-/);
+    } finally {
+      fs.rmSync(path.join(root, 'links'), { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   test('edit_file needs an old_text that occurs once, and changes nothing otherwise', async () => {
@@ -109,4 +135,173 @@ describe('code tools', () => {
     const pushed = await tools.call('shell', { command: 'git push --force origin main' });
     expect(pushed.isError).toBe(true);
   }, 60_000);
+
+  windowsTest('shell runs a later command in a PowerShell that started before it, with no state from the last one', async () => {
+    await tools.call('shell', { command: '$left = 1' });
+    // The next PowerShells start after an answer: give them the time to exist.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const asked = Date.now();
+    const result = await tools.call('shell', { command: '([DateTimeOffset](Get-Process -Id $PID).StartTime).ToUnixTimeMilliseconds(); "left=$left"; (Get-Location).Path', cwd: 'src' });
+    const [started, left, folder] = answer(result).split('stdout:\n')[1].split(/\r?\n/);
+    expect(Number(started)).toBeLessThan(asked);
+    expect(left).toBe('left=');
+    expect(path.basename(folder)).toBe('src');
+  }, 60_000);
+
+  windowsTest('another code tool starts the PowerShells, so the first shell command finds one', async () => {
+    disposeShells();
+    await createCodeTools({ root }).call('read_file', { path: 'src/Shop.luau' });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const asked = Date.now();
+    const result = answer(await tools.call('shell', { command: '([DateTimeOffset](Get-Process -Id $PID).StartTime).ToUnixTimeMilliseconds()' }));
+    expect(Number(/stdout:\n(\d+)/.exec(result)?.[1])).toBeLessThan(asked);
+  }, 60_000);
+
+  windowsTest('shell answers the exit code of a failed command and its error text', async () => {
+    const native = await tools.call('shell', { command: 'cmd /c exit 3' });
+    expect(native.isError).toBe(true);
+    expect(answer(native)).toMatch(/^Exit code 3 after/);
+    const cmdlet = await tools.call('shell', { command: 'Write-Error boom' });
+    expect(cmdlet.isError).toBe(true);
+    expect(answer(cmdlet)).toMatch(/^Exit code 1 after[^]*stderr:\n[^]*boom/);
+  }, 60_000);
+
+  test('shell does not wait for a process the command left running with its output open', async () => {
+    const child = "setTimeout(() => {}, 20000)";
+    const parent = `const c = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(child)}], { stdio: 'inherit', detached: true }); c.unref(); console.log('ready ' + c.pid)`;
+    fs.writeFileSync(path.join(root, 'leave.cjs'), parent);
+    const call = process.platform === 'win32' ? '& ' : '';
+    const started = Date.now();
+    const result = answer(await tools.call('shell', { command: `${call}'${process.execPath}' leave.cjs` }));
+    const took = Date.now() - started;
+    const pid = Number(/ready (\d+)/.exec(result)?.[1]);
+    expect(pid).toBeGreaterThan(0);
+    expect(took).toBeLessThan(15_000);
+    process.kill(pid);
+    expect(result).toMatch(/^Exit code 0 after/);
+  }, 60_000);
+
+  test('shell stops a command at its timeout', async () => {
+    const result = await tools.call('shell', { command: 'echo before; sleep 30', timeout_seconds: 3 });
+    expect(result.isError).toBe(true);
+    expect(answer(result)).toMatch(/^Stopped after \d+ s: the command reached its timeout\.\n\nstdout:\nbefore/);
+  }, 60_000);
+
+  test('shell keeps the start and the end of a long output', async () => {
+    fs.writeFileSync(path.join(root, 'long.cjs'), "process.stdout.write('first\\n' + 'x'.repeat(200000) + '\\nlast\\n')");
+    const call = process.platform === 'win32' ? '& ' : '';
+    const result = answer(await tools.call('shell', { command: `${call}'${process.execPath}' long.cjs` }));
+    expect(result).toMatch(/stdout:\nfirst\n/);
+    expect(result).toMatch(/characters cut/);
+    expect(result.trimEnd().endsWith('last')).toBe(true);
+    expect(result.length).toBeLessThan(31_000);
+  }, 60_000);
+});
+
+describe('search_code with a search program', () => {
+  let root: string;
+  const installed = installedSearchProgram();
+
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'code-search-'));
+    fs.mkdirSync(path.join(root, 'src', 'deep'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.gitignore'), 'build/\n');
+    fs.mkdirSync(path.join(root, 'build'));
+    fs.writeFileSync(path.join(root, 'build', 'out.ts'), 'const hit = 0;\n');
+    fs.writeFileSync(path.join(root, 'top.ts'), 'const hit = 1;\r\nother\r\n');
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'one\nconst hit = 2;\nthree\nfour\nfive\nsix\nconst HIT = 3;\n');
+    fs.writeFileSync(path.join(root, 'src', 'deep', 'b.luau'), 'local hit = 4\n');
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' });
+  });
+
+  afterAll(async () => {
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  /** A search program that answers each search with what `body` (JavaScript, with `args`) returns. */
+  const fake = (name: string, body: string): { file: string; args: string[] } => {
+    const script = path.join(root, 'build', `${name}.cjs`);
+    fs.writeFileSync(script, `
+      const answer = (args) => { ${body} };
+      require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const m = JSON.parse(line);
+        if (m.id === undefined) return;
+        const result = m.method === 'tools/call' ? answer(m.params.arguments) : {};
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }));
+      });`);
+    return { file: process.execPath, args: [script] };
+  };
+
+  test('git grep groups the matches of a file under its path', async () => {
+    const tools = createCodeTools({ root, shell: false, searchProgram: null });
+    expect(answer(await tools.call('search_code', { pattern: 'hit = [24]' }))).toBe('src/a.ts\n2:const hit = 2;\n\nsrc/deep/b.luau\n1:local hit = 4');
+  });
+
+  (installed === null ? test.skip : test)('the program and git grep give the same answers', async () => {
+    const fast = createCodeTools({ root, shell: false, searchProgram: installed });
+    const plain = createCodeTools({ root, shell: false, searchProgram: null });
+    for (const args of [
+      { pattern: 'hit' }, { pattern: 'hit', ignore_case: true }, { pattern: 'hit', context: 1, ignore_case: true }, { pattern: 'hit', output: 'files' },
+      { pattern: 'hit', output: 'count' }, { pattern: 'hit', path: 'src' }, { pattern: 'hit', path: 'src/a.ts' }, { pattern: 'hit', path: '*.ts' },
+      { pattern: 'hit', path: 'src/**/*.luau' }, { pattern: '(?<=const )hit' }, { pattern: 'nothing-like-this' },
+    ]) {
+      expect([args, answer(await fast.call('search_code', args))]).toEqual([args, answer(await plain.call('search_code', args))]);
+    }
+    fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'const hit = 5;\n');
+    expect(answer(await fast.call('search_code', { pattern: 'hit = 5', output: 'files' }))).toBe('src/new.ts');
+  }, 60_000);
+
+  test('an error of the program is the answer, and a program that ended is started again', async () => {
+    const failing = createCodeTools({ root, shell: false, searchProgram: fake('fails', "return { isError: true, content: [{ type: 'text', text: 'bad pattern' }] };") });
+    const refusedSearch = await failing.call('search_code', { pattern: '(' });
+    expect(refusedSearch.isError).toBe(true);
+    expect(answer(refusedSearch)).toContain('bad pattern');
+
+    const dying = createCodeTools({ root, shell: false, searchProgram: fake('dies', "if (args.pattern === 'die') process.exit(1); return { content: [{ type: 'text', text: 'pid ' + process.pid }] };") });
+    const first = answer(await dying.call('search_code', { pattern: 'x' }));
+    expect(answer(await dying.call('search_code', { pattern: 'y' }))).toBe(first);
+    const died = await dying.call('search_code', { pattern: 'die' });
+    expect(died.isError).toBe(true);
+    expect(answer(died)).toMatch(/search program ended/);
+    expect(answer(await dying.call('search_code', { pattern: 'x' }))).toMatch(/^pid \d+$/);
+  }, 60_000);
+
+  test('searches asked while one runs go to the program together, and each gets its own answer', async () => {
+    const script = path.join(root, 'build', 'batches.cjs');
+    fs.writeFileSync(script, `
+      const reply = (m) => ({ jsonrpc: '2.0', id: m.id, result: m.method === 'tools/call' ? { content: [{ type: 'text', text: m.params.arguments.pattern + ' in ' + lines }] } : {} });
+      let lines = 0;
+      require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const m = JSON.parse(line);
+        if (!Array.isArray(m) && m.id === undefined) return;
+        lines += 1;
+        const answer = Array.isArray(m) ? m.map(reply) : reply(m);
+        setTimeout(() => console.log(JSON.stringify(answer)), 20);
+      });`);
+    const tools = createCodeTools({ root, shell: false, searchProgram: { file: process.execPath, args: [script] } });
+    expect(answer(await tools.call('search_code', { pattern: 'first' }))).toBe('first in 2');
+    const all = await Promise.all(['a', 'b', 'c', 'd'].map(async (pattern) => answer(await tools.call('search_code', { pattern }))));
+    expect(all).toEqual(['a in 3', 'b in 4', 'c in 4', 'd in 4']);
+  }, 60_000);
+
+  test('a line of the program that is not JSON fails the search, not the server', async () => {
+    const noisy = createCodeTools({ root, shell: false, searchProgram: fake('noisy', "if (args.pattern === 'noise') { console.log('oops'); } return { content: [{ type: 'text', text: 'fine' }] };") });
+    expect(answer(await noisy.call('search_code', { pattern: 'x' }))).toBe('fine');
+    const failed = await noisy.call('search_code', { pattern: 'noise' });
+    expect(failed.isError).toBe(true);
+    expect(answer(failed)).toMatch(/not JSON.*oops/);
+    expect(answer(await noisy.call('search_code', { pattern: 'x' }))).toBe('fine');
+  }, 60_000);
+
+  test('a folder outside git is searched with git grep', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'code-search-plain-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'a.txt'), 'hit\n');
+      const tools = createCodeTools({ root: outside, shell: false, searchProgram: fake('unused', "return { content: [{ type: 'text', text: 'the program ran' }] };") });
+      expect(answer(await tools.call('search_code', { pattern: 'hit' }))).toBe('a.txt\n1:hit');
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

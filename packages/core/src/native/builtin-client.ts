@@ -29,6 +29,8 @@ const HANDSHAKE_TIMEOUT_MS = 5_000;
 export interface BuiltinStudio {
   id: string;
   name?: string;
+  /** The name of the place file it opened, with no folder; absent for a published place. */
+  file?: string;
 }
 
 export interface BuiltinCallOptions {
@@ -270,7 +272,11 @@ export async function connectBuiltinClient(deps: BuiltinClientDeps = {}): Promis
       const studios = Array.isArray(answer.studios) ? answer.studios : [];
       return studios.flatMap((studio): BuiltinStudio[] => {
         if (!isRecord(studio) || typeof studio.id !== 'string' || studio.id === '') return [];
-        return [typeof studio.name === 'string' ? { id: studio.id, name: studio.name } : { id: studio.id }];
+        return [{
+          id: studio.id,
+          ...(typeof studio.name === 'string' ? { name: studio.name } : {}),
+          ...(typeof studio.file === 'string' && studio.file !== '' ? { file: studio.file } : {}),
+        }];
       });
     },
     async callTool(name, args, options) {
