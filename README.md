@@ -71,43 +71,48 @@ tools only.
 
 ## How long each tool takes
 
-The time from the request to the whole answer, as the MCP client sees it. p50 is
-the middle call; 9 of 10 calls are faster than p90. Your computer and your project
-change the numbers.
+The time from the request to the whole answer. p50 is the middle call; 9 of 10 calls
+are faster than p90. Your computer and your project change the numbers.
 
 ### Code tools
 
-Version 3.2.0 in this repository (282 files), 12 to 187 calls each, on a busy
-Ryzen 5 5600G with Windows 11 and Node.js 24.
+Version 3.2.0. Each call stands beside the same work done by Claude Code's own tool.
+Claude Code 2.1.358 with default settings made both calls in turn, half a second
+apart, in five sessions, and the times are the ones it counts itself (`duration_ms`
+in its telemetry). 30 calls each, on a Ryzen 5 5600G with Windows 11 and Node.js 24,
+with other programs open (CPU at 9 to 89%). Claude Code has no tool like `code_map`.
 
-| Call | p50 | p90 |
-|---|---|---|
-| `shell`: `echo ok` | 0.6 ms | 1.2 ms |
-| `read_file`: 40 lines | 1.5 ms | 3.5 ms |
-| `read_file`: 1,000 lines | 4.2 ms | 6.5 ms |
-| `write_file`: 200 lines | 5.8 ms | 8.5 ms |
-| `edit_file`: one replacement | 6.7 ms | 8.8 ms |
-| `shell`: a PowerShell cmdlet | 39 ms | 43 ms |
-| `shell`: `git log -1` | 86 ms | 90 ms |
-| `code_map`: find a name | 93 ms | 123 ms |
-| `git`: `log` | 95 ms | 107 ms |
-| `code_map`: outline a file | 97 ms | 107 ms |
-| `git`: `status` | 115 ms | 135 ms |
-| `shell`: `node -e "1"` | 134 ms | 197 ms |
-| `search_code`: one folder | 155 ms | 176 ms |
-| `search_code`: the whole repository | 158 ms | 173 ms |
-| `shell`: `git status; git log; git diff` | 222 ms | 227 ms |
+In this repository (282 files):
+
+| Call | Tessel Tools p50 | p90 | Claude Code tool | p50 | p90 |
+|---|---|---|---|---|---|
+| `read_file`: 40 lines | 3 ms | 5 ms | Read | 17 ms | 33 ms |
+| `read_file`: 1,000 lines | 3 ms | 5 ms | Read | 17 ms | 34 ms |
+| `write_file`: 200 lines | 8 ms | 17 ms | Write | 33 ms | 80 ms |
+| `edit_file`: one replacement | 9 ms | 18 ms | Edit | 32 ms | 60 ms |
+| `search_code`: one folder | 97 ms | 185 ms | Grep | 50 ms | 77 ms |
+| `search_code`: the whole repository | 114 ms | 202 ms | Grep | 49 ms | 96 ms |
+| `code_map`: find a name | 65 ms | 119 ms | none | | |
+| `code_map`: outline a file | 72 ms | 122 ms | none | | |
+| `git`: `status` | 74 ms | 131 ms | Bash | 219 ms | 569 ms |
+| `git`: `log` | 64 ms | 116 ms | Bash | 202 ms | 470 ms |
+| `shell`: `echo ok` | 2 ms | 4 ms | Bash | 110 ms | 162 ms |
+| `shell`: `Get-ChildItem -Name` | 38 ms | 71 ms | Bash, `ls` | 177 ms | 339 ms |
+| `shell`: `git log -1` | 65 ms | 143 ms | Bash | 206 ms | 450 ms |
+| `shell`: `git status; git log; git diff` | 119 ms | 249 ms | Bash | 409 ms | 953 ms |
+| `shell`: `node -e "1"` | 84 ms | 151 ms | Bash | 228 ms | 437 ms |
 
 In a repository of 15,000 files:
 
-| Call | p50 | p90 |
-|---|---|---|
-| `search_code`: one folder | 135 ms | 156 ms |
-| `git`: `status` | 290 ms | 399 ms |
-| `code_map`: find a name | 540 ms | 1.0 s |
-| `search_code`: the whole repository | 1.6 s | 1.8 s |
+| Call | Tessel Tools p50 | p90 | Claude Code tool | p50 | p90 |
+|---|---|---|---|---|---|
+| `search_code`: one folder | 180 ms | 394 ms | Grep | 70 ms | 141 ms |
+| `search_code`: the whole repository | 3.8 s | 7.9 s | Grep | 830 ms | 1.3 s |
+| `code_map`: find a name | 351 ms | 798 ms | none | | |
+| `git`: `status` | 151 ms | 322 ms | Bash | 310 ms | 661 ms |
 
-- Give `search_code` a `path` in a large repository: it is about 12 times faster.
+- Claude Code's Grep is faster than `search_code`, which asks git grep. Give `search_code`
+  a `path` in a large repository: it is many times faster.
 - The server takes 1 to 2 seconds to start, once per session.
 - On Windows a few PowerShells wait ready for `shell`. Many PowerShell commands with
   no pause between them use those up, and the next one waits for a new PowerShell
