@@ -1,6 +1,7 @@
-import { HttpService } from "@rbxts/services";
+import { HttpService, RunService } from "@rbxts/services";
 import * as RenderMonitor from "./RenderMonitor";
 import RuntimeLogBuffer from "./RuntimeLogBuffer";
+import Recording from "./Recording";
 import QueryHandlers from "./handlers/QueryHandlers";
 import PropertyHandlers from "./handlers/PropertyHandlers";
 import BuildHandlers from "./handlers/BuildHandlers";
@@ -43,13 +44,9 @@ interface SettingsStore {
 }
 
 const routeMap: Record<string, Handler> = {
-	"/api/file-tree": QueryHandlers.getFileTree,
-	"/api/search-files": QueryHandlers.searchFiles,
 	"/api/place-info": QueryHandlers.getPlaceInfo,
 	"/api/search-objects": QueryHandlers.searchObjects,
 	"/api/instance-properties": QueryHandlers.getInstanceProperties,
-	"/api/search-by-property": QueryHandlers.searchByProperty,
-	"/api/class-info": QueryHandlers.getClassInfo,
 	"/api/project-structure": QueryHandlers.getProjectStructure,
 	"/api/grep-scripts": QueryHandlers.grepScripts,
 
@@ -124,13 +121,28 @@ const routeMap: Record<string, Handler> = {
 
 let booted = false;
 
-/** Starts what runs between calls (the Output buffer and the frame clock), once per DataModel. */
-function boot(settings: SettingsStore): void {
+type KeptLog = ReturnType<typeof RuntimeLogBuffer.stop>;
+
+/**
+ * Starts what runs between calls (the Output buffer, the frame clock and Edit's undo history), once per DataModel.
+ * `kept` is what `stop` gave of an older version that this one replaces: Tessel was updated with Studio open.
+ */
+function boot(settings: SettingsStore, kept?: KeptLog): void {
 	if (booted) return;
 	booted = true;
 	RenderMonitor.start();
-	RuntimeLogBuffer.install();
+	RuntimeLogBuffer.install(kept);
 	BreakpointHandlers.init(settings as unknown as Plugin);
+	if (RunService.IsEdit()) {
+		task.spawn(Recording.enableHistory);
+		task.spawn(QueryHandlers.readPublishedName);
+	}
+}
+
+/** Ends what runs between calls, and gives the Output buffer to the version that boots next. */
+function stop(): KeptLog {
+	RenderMonitor.stop();
+	return RuntimeLogBuffer.stop();
 }
 
 /** Answers one request. `body` is the request data as JSON, and the answer is JSON too. */
@@ -148,4 +160,4 @@ function dispatch(endpoint: string, body: string): string {
 	return encoded as string;
 }
 
-export = { boot, dispatch };
+export = { boot, dispatch, stop };

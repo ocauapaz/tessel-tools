@@ -85,12 +85,14 @@ function simulateMouseInput(requestData: Record<string, unknown>) {
 	const [success, err] = pcall(() => {
 		if (action === "click") {
 			vi.SendMouseButton(pos, inputType, true);
-			task.wait(0.05);
+			// The press lasts one drawn frame at any frame rate, so code that reads the button each frame sees it.
+			RenderMonitor.waitFrames(1);
 			vi.SendMouseButton(pos, inputType, false);
 			// MouseButton1Click is dispatched after the release call yields back to
-			// the engine. Do not report a completed click while its target callback
+			// the engine, in the next frame, and what its callback changed is drawn in
+			// the one after. Do not report a completed click while its target callback
 			// can still be invalidated by the caller's immediate follow-up action.
-			task.wait(0.1);
+			RenderMonitor.waitFrames(2);
 		} else if (action === "mouseDown") {
 			vi.SendMouseButton(pos, inputType, true);
 		} else if (action === "mouseUp") {

@@ -4,7 +4,7 @@ import { checkFile, gitIgnored, locateScript, scriptFiles, type Ownership, type 
 import type { PlannedTop } from './new-files.js';
 import { projectFingerprint } from './project-fingerprint.js';
 import { probeRojoServer } from './rojo-server.js';
-import { RojoError, execRojo, loadSourcemap, rojoVersion, type RojoRunner, type SourcemapNode } from './sourcemap.js';
+import { RojoError, execRojo, loadSourcemap, rojoVersion, scriptsOnly, type RojoRunner, type SourcemapNode } from './sourcemap.js';
 import type { StudioOwner } from './identity-history.js';
 import {
   applyStructure, backupFolder, planStructure,
@@ -121,12 +121,12 @@ interface Deps {
 /**
  * A sourcemap, and the project's fingerprint when it was read. It answers a
  * later question for as long as the fingerprint is the same; with no
- * fingerprint it is only good for `READ_CACHE_MS` of reads.
+ * fingerprint (`undefined`) it is only good for `READ_CACHE_MS` of reads.
  */
 interface CachedSourcemap {
   at: number;
   tree: SourcemapNode;
-  fingerprint?: string;
+  fingerprint: Promise<string | undefined>;
 }
 
 /**
@@ -136,6 +136,8 @@ interface CachedSourcemap {
 export class RojoIntegration {
   private readonly links = new Map<string, ProjectLink>();
   private readonly cache = new Map<string, CachedSourcemap>();
+  /** The sourcemap with every instance in it, which structural changes are planned against, by project file. */
+  private readonly structures = new Map<string, CachedSourcemap>();
   /** Whether Git ignores a file, by its path, with what the answer was read from. */
   private readonly ignoredAnswers = new Map<string, { signature: string; at: number; ignored: boolean }>();
   /** The question about a project's scripts that is under way, by its root: the reads that start meanwhile wait for it. */
@@ -158,13 +160,40 @@ export class RojoIntegration {
    * Rojo's sourcemap, read now, with the project's fingerprint when the
    * project did not change while Rojo read it: taken before and after, a
    * fingerprint that moved in between is not kept, and the next question asks
-   * Rojo again.
+   * Rojo again. The one after is taken behind the answer: the next question
+   * waits for it, not this one. `before` is the one taken already, if any.
    */
-  private async readSourcemap(projectFile: string): Promise<CachedSourcemap> {
-    const before = await this.fingerprint(projectFile).catch(() => undefined);
-    const tree = await loadSourcemap(projectFile, this.run);
-    const after = before === undefined ? undefined : await this.fingerprint(projectFile).catch(() => undefined);
-    return { at: this.now(), tree, ...(before !== undefined && before === after ? { fingerprint: before } : {}) };
+  private async readSourcemap(projectFile: string, options: { nonScripts?: boolean; before?: Promise<string | undefined> } = {}): Promise<CachedSourcemap> {
+    const before = await (options.before ?? this.print(projectFile));
+    const tree = await loadSourcemap(projectFile, this.run, options);
+    const fingerprint = before === undefined ? Promise.resolve(undefined) : this.print(projectFile).then((after) => after === before ? before : undefined);
+    return { at: this.now(), tree, fingerprint };
+  }
+
+  private print(projectFile: string): Promise<string | undefined> {
+    return this.fingerprint(projectFile).catch(() => undefined);
+  }
+
+  /**
+   * The project's fingerprint, read from now on: a write starts it beside its plan's trip to Studio, so
+   * `planStructure` and `resolve` do not wait for it after.
+   */
+  startPrint(link: ProjectLink): Promise<string | undefined> {
+    return this.print(link.projectFile);
+  }
+
+  /** The sourcemap a structural change is planned against: the kept one while the project's fingerprint is its own, else Rojo's, read now. */
+  private async structure(projectFile: string, print: Promise<string | undefined>): Promise<SourcemapNode> {
+    const kept = this.structures.get(projectFile);
+    const now = await print;
+    if (kept !== undefined && now !== undefined && await kept.fingerprint === now) return kept.tree;
+    return (await this.readStructure(projectFile, print)).tree;
+  }
+
+  private async readStructure(projectFile: string, before?: Promise<string | undefined>): Promise<CachedSourcemap> {
+    const read = await this.readSourcemap(projectFile, { nonScripts: true, ...(before === undefined ? {} : { before }) });
+    this.structures.set(projectFile, read);
+    return read;
   }
 
   /**
@@ -172,19 +201,26 @@ export class RojoIntegration {
    * the kept sourcemap only while the project's fingerprint is the one the
    * sourcemap was read with, which says no file or folder was added, removed
    * or renamed and no project, model or meta file was saved since. A read
-   * also takes one read in the last `READ_CACHE_MS`.
+   * also takes one read in the last `READ_CACHE_MS`. The map a structural
+   * change read answers too, by the same rule: a script written right after
+   * the build that made its file starts no Rojo.
    */
-  private async sourcemap(projectFile: string, fresh: boolean): Promise<SourcemapNode> {
+  private async sourcemap(projectFile: string, fresh: boolean, asked?: Promise<string | undefined>): Promise<SourcemapNode> {
     const cached = this.cache.get(projectFile);
-    if (cached) {
-      if (!fresh && this.now() - cached.at <= READ_CACHE_MS) return cached.tree;
-      if (cached.fingerprint !== undefined && await this.fingerprint(projectFile).catch(() => undefined) === cached.fingerprint) {
-        // Another call may have replaced the entry while the names were read; this tree is still the project's.
-        if (this.cache.get(projectFile) === cached) cached.at = this.now();
-        return cached.tree;
-      }
+    if (cached && !fresh && this.now() - cached.at <= READ_CACHE_MS) return cached.tree;
+    const before = asked ?? this.print(projectFile);
+    const print = await before;
+    if (cached !== undefined && print !== undefined && await cached.fingerprint === print) {
+      // Another call may have replaced the entry while the names were read; this tree is still the project's.
+      if (this.cache.get(projectFile) === cached) cached.at = this.now();
+      return cached.tree;
     }
-    const read = await this.readSourcemap(projectFile);
+    // A project whose structure was changed once has its whole map kept: one run of Rojo then answers for both.
+    let whole = this.structures.get(projectFile);
+    if (whole !== undefined && (print === undefined || await whole.fingerprint !== print)) whole = await this.readStructure(projectFile, before);
+    const read = whole === undefined
+      ? await this.readSourcemap(projectFile, { before })
+      : { at: this.now(), tree: scriptsOnly(whole.tree), fingerprint: whole.fingerprint };
     this.cache.set(projectFile, read);
     return read.tree;
   }
@@ -218,7 +254,10 @@ export class RojoIntegration {
 
   unlink(instanceId: string): boolean {
     const link = this.links.get(instanceId);
-    if (link) this.cache.delete(link.projectFile);
+    if (link) {
+      this.cache.delete(link.projectFile);
+      this.structures.delete(link.projectFile);
+    }
     return this.links.delete(instanceId);
   }
 
@@ -318,9 +357,9 @@ export class RojoIntegration {
     segments: string[],
     studioClassName: string | undefined,
     uniqueInStudio: boolean,
-    options: { fresh: boolean },
+    options: { fresh: boolean; print?: Promise<string | undefined> },
   ): Promise<Ownership> {
-    const tree = await this.sourcemap(link.projectFile, options.fresh);
+    const tree = await this.sourcemap(link.projectFile, options.fresh, options.print);
     const located = locateScript(tree, segments, studioClassName, uniqueInStudio);
     if (!('found' in located)) return located;
     const absolute = path.resolve(link.root, located.found);
@@ -378,13 +417,13 @@ export class RojoIntegration {
     return ignored;
   }
 
-  private context(link: ProjectLink): StructureContext {
-    // One fresh read per plan or check, never the edits' cache: a structural change needs Rojo's current view.
+  private context(link: ProjectLink, read: () => Promise<SourcemapNode>): StructureContext {
+    // One view of the project per plan or check.
     let tree: Promise<SourcemapNode> | undefined;
     return {
       projectFile: link.projectFile,
       root: link.root,
-      sourcemap: () => (tree ??= loadSourcemap(link.projectFile, this.run, { nonScripts: true })),
+      sourcemap: () => (tree ??= read()),
       ignored: this.ignored,
     };
   }
@@ -393,10 +432,11 @@ export class RojoIntegration {
    * Where a planned build or property write belongs on a linked place: saved
    * to the project's files, applied in Studio, or refused. Reads only the
    * project files until something lands in a project folder, so a change with
-   * nothing to do with the project never waits on Rojo.
+   * nothing to do with the project never waits on Rojo. `print` is the
+   * project's fingerprint when the caller already asked for it (`startPrint`).
    */
-  planStructure(link: ProjectLink, tops: PlannedTop[], lives: PlannedLive[]): Promise<Disposition> {
-    return planStructure(this.context(link), tops, lives);
+  planStructure(link: ProjectLink, tops: PlannedTop[], lives: PlannedLive[], print?: Promise<string | undefined>): Promise<Disposition> {
+    return planStructure(this.context(link, () => this.structure(link.projectFile, print ?? this.print(link.projectFile))), tops, lives);
   }
 
   /**
@@ -410,7 +450,8 @@ export class RojoIntegration {
     this.cache.delete(link.projectFile);
     let applied: { lockReleaseWarning?: string };
     try {
-      applied = await applyStructure(this.context(link), change, backup, beforeApply);
+      // The check of what the files now make is always Rojo's own, read after they changed, never a kept map.
+      applied = await applyStructure(this.context(link, async () => (await this.readStructure(link.projectFile)).tree), change, backup, beforeApply);
     } finally {
       this.cache.delete(link.projectFile);
     }

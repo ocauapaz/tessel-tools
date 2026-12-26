@@ -1,6 +1,6 @@
 {
   "name": "tessel-tools",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "private": true,
   "description": "MCP server with Roblox Studio tools and code tools (read, search, map, edit, write, git, shell) for AI coding agents.",
   "license": "AGPL-3.0-or-later",
@@ -21,6 +21,7 @@
     "compile:plugin": "node scripts/compile-plugin.mjs",
     "build:runtime": "npm run compile:plugin && node scripts/build-runtime.mjs",
     "build:all": "npm run build && npm run build:runtime",
+    "stage:search": "node scripts/stage-search.mjs",
     "start": "node packages/robloxstudio-mcp/dist/tessel-tools.js",
     "lint": "oxlint packages/core/src packages/robloxstudio-mcp/src",
     "typecheck": "tsgo --noEmit -p packages/core/tsconfig.json",

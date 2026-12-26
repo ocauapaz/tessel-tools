@@ -17,5 +17,6 @@ export interface StudioTransportQueue {
   onRequestAvailable(listener: (physicalSessionId: string) => void): () => void;
   onSessionClosed(listener: (session: StudioSession) => void): () => void;
   setDeliveryActive(physicalSessionId: string, owner: string, active: boolean): void;
-  updateInstanceActivity(pluginSessionId: string): void;
+  /** Whether the session is still registered. */
+  updateInstanceActivity(pluginSessionId: string): boolean;
 }

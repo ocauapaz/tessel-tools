@@ -207,6 +207,15 @@ describe('primary source ownership through actual loopback HTTP (Studio and Rojo
     expect(fs.readFileSync(fixture.file, 'utf8')).toBe('local x = 1\n');
   });
 
+  test.each(['the primary', 'a proxy'])('set_properties from %s refuses a null value by name and sends nothing', async (from) => {
+    const primary = await host();
+    const { tools } = from === 'a proxy' ? await proxy(primary) : primary;
+    primary.calls.length = 0;
+    await expect(async () => tools.setProperties(SCRIPT, { Enabled: false, Parent: null }, INSTANCE))
+      .rejects.toThrow(/cannot set Parent to null, so nothing was changed: to clear a property, use execute_luau/);
+    expect(primary.calls).toHaveLength(0);
+  });
+
   test('two proxy links/unlinks are isolated, while primary local Tools and HTTP share their own scope', async () => {
     const primary = await host();
     const aProject = project('A');
@@ -308,7 +317,17 @@ describe('primary source ownership through actual loopback HTTP (Studio and Rojo
     const fixture = project('Written');
     const writer = await proxy(primary);
     await writer.tools.manageInstance({ action: 'link_project', instance_id: INSTANCE, project: fixture.projectFile });
+    // The save waits 5 s for Studio to show the new text. The clock passes them once Studio was read after the save and
+    // still held the old text.
+    let ahead = 0;
+    const realNow = Date.now;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead);
+    const stopWatching = primary.bridge.onRequestAvailable(() => {
+      if (primary.calls.at(-1)?.endpoint === '/api/get-script-source' && fs.readFileSync(fixture.file, 'utf8') === 'local x = 2\n') ahead = 5_000;
+    });
     const result = bodyOf(await writer.tools.editScriptLines(SCRIPT, 'x = 1', 'x = 2', undefined, INSTANCE));
+    stopWatching();
+    clock.mockRestore();
     expect(result).toMatchObject({ success: true, saved: { sync: 'pending' } });
     expect(fs.readFileSync(fixture.file, 'utf8')).toBe('local x = 2\n');
     expect(primary.studio.source).toBe('local x = 1\n');

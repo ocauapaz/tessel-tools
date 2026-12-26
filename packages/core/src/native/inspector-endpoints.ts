@@ -14,13 +14,9 @@
  * what the inspector's tools actually send.
  */
 export const INSPECTOR_ENDPOINTS: ReadonlySet<string> = new Set([
-  '/api/file-tree',
-  '/api/search-files',
   '/api/place-info',
   '/api/search-objects',
   '/api/instance-properties',
-  '/api/search-by-property',
-  '/api/class-info',
   '/api/project-structure',
   '/api/grep-scripts',
   '/api/get-script-source',

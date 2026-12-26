@@ -15,14 +15,17 @@
 //
 //   3. Return-value formatting: tables get HttpService:JSONEncode'd so the
 //      caller sees `{"x":1,"y":2}` instead of `table: 0xaddr`; primitives
-//      pass through tostring. The encode is pcall'd so cycles or
-//      non-serializable values gracefully fall back to tostring.
+//      pass through tostring. A Roblox value inside a table is written as text
+//      first (see jsonReady), and a table that holds itself falls back to
+//      tostring.
 //
 // Before this module existed, the client peer used a stripped-down
 // require-only execution path that lacked both the wrapper and the JSON
 // formatting, producing two well-known papercuts:
 //   - `print("hi")` (no return) failed with "Module code did not return..."
 //   - Returning a table yielded `table: 0xaddr` instead of structured data.
+
+import Utils from "./Utils";
 
 const HttpService = game.GetService("HttpService");
 const LogService = game.GetService("LogService");
@@ -41,6 +44,8 @@ interface ExecuteResult {
 	message?: string;
 }
 
+/** What JSONEncode writes as it is. */
+const JSON_KINDS = new Set<string>(["nil", "string", "number", "boolean", "buffer"]);
 const PAYLOAD_INSTANCE_NAME = "__TesselExecLuauPayload";
 const REQUIRE_GENERIC_ERROR = "Requested module experienced an error while loading";
 
@@ -88,16 +93,16 @@ function buildWrapper(code: string, payloadInstanceName = PAYLOAD_INSTANCE_NAME)
 \tlocal __mcp_real_require = require
 \tlocal print = function(...)
 \t\t__mcp_real_print(...)
-\t\tlocal args = {...}
-\t\tlocal parts = table.create(#args)
-\t\tfor i, a in ipairs(args) do parts[i] = tostring(a) end
+\t\tlocal args = table.pack(...)
+\t\tlocal parts = table.create(args.n)
+\t\tfor i = 1, args.n do parts[i] = tostring(args[i]) end
 \t\ttable.insert(__mcp_output, table.concat(parts, "\\t"))
 \tend
 \tlocal warn = function(...)
 \t\t__mcp_real_warn(...)
-\t\tlocal args = {...}
-\t\tlocal parts = table.create(#args)
-\t\tfor i, a in ipairs(args) do parts[i] = tostring(a) end
+\t\tlocal args = table.pack(...)
+\t\tlocal parts = table.create(args.n)
+\t\tfor i = 1, args.n do parts[i] = tostring(args[i]) end
 \t\ttable.insert(__mcp_output, "[warn] " .. table.concat(parts, "\\t"))
 \tend
 \tlocal function __mcp_is_stack_noise(msg)
@@ -300,13 +305,49 @@ function isLoadstringUnavailable(err: unknown): boolean {
 	return matchStart !== undefined;
 }
 
+// The value with everything JSON has no form for as text. JSONEncode raises no
+// error for a Vector3, a CFrame or an Instance inside a table: it writes null,
+// which reads as "there is none". So each gets the text it has in
+// get_instance_properties: an Instance its path, any other value its tostring.
+// The native eval of the desktop (native-play.ts) has the same rule. A table is
+// cloned, so an array stays one; `copies` keeps a cycle a cycle, which
+// JSONEncode refuses.
+function jsonReady(value: unknown, copies: Map<unknown, unknown>): unknown {
+	const kind = typeOf(value);
+	if (JSON_KINDS.has(kind)) return value;
+	if (kind === "Instance") return Utils.getInstancePath(value as Instance);
+	if (kind !== "table") return tostring(value);
+	const known = copies.get(value);
+	if (known !== undefined) return known;
+	const source = value as Map<unknown, defined>;
+	const copy = table.clone(source);
+	copies.set(source, copy);
+	const named = new Map<string, number>();
+	for (const [key, item] of pairs(source)) {
+		const written = jsonReady(item, copies) as defined;
+		if (typeIs(key, "string") || typeIs(key, "number")) {
+			if (written !== item) copy.set(key, written);
+			continue;
+		}
+		// Two instances of one name share a path: the second is "path (2)", so no entry is lost.
+		const text = tostring(typeIs(key, "table") ? key : jsonReady(key, copies));
+		const count = (named.get(text) ?? 0) + 1;
+		named.set(text, count);
+		copy.delete(key);
+		copy.set(count === 1 ? text : `${text} (${count})`, written);
+	}
+	return copy;
+}
+
 // Returns a string suitable for `returnValue`. Tables get JSON-encoded so
-// the caller sees structured data instead of "table: 0xaddr". Anything that
-// JSONEncode chokes on (cycles, Roblox userdata) falls back to tostring.
+// the caller sees structured data instead of "table: 0xaddr". A table that
+// JSONEncode refuses (a cycle) falls back to tostring.
 function formatReturnValue(value: unknown): string {
 	if (value === undefined) return "";
 	if (typeIs(value, "table")) {
-		const [ok, encoded] = pcall(() => HttpService.JSONEncode(value));
+		// Only a table with a locked metatable cannot be cloned: it is encoded as it is.
+		const [copied, ready] = pcall(() => jsonReady(value, new Map()));
+		const [ok, encoded] = pcall(() => HttpService.JSONEncode(copied ? ready : value));
 		if (ok) return encoded as string;
 	}
 	return tostring(value);

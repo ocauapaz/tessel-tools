@@ -25,7 +25,8 @@ function wordAt(rest: string): { word: Word; length: number } | null {
   // A quoted word ends at its quote: PowerShell makes two words of "a"b.
   const whole = /^(?:"([^"$`]+)"|'([^']+)')(?=[ \t;&|]|$)/.exec(rest);
   if (whole !== null) return { word: { text: whole[1] ?? whole[2], quoted: true }, length: whole[0].length };
-  const bare = /^(?:[\w./\\:=+%^~-]+(?:"[^"$`]+"(?!["'])|'[^']+'(?!["']))?)+(?=[ \t;&|]|$)/.exec(rest);
+  // One bare character a round: with a + here, a word that does not end well takes 2^length steps to refuse.
+  const bare = /^(?:[\w./\\:=+%^~-](?:"[^"$`]+"(?!["'])|'[^']+'(?!["']))?)+(?=[ \t;&|]|$)/.exec(rest);
   if (bare === null) return null;
   const raw = bare[0];
   // ~ is the home folder, % an alias, --% stops the parser, and PowerShell cuts -a.b and -a:b in two.
@@ -75,4 +76,24 @@ export function plainCommand(command: string, options: { chains: boolean }): Pla
   if (words.length === 0) return steps.length > 0 && join === ';' ? steps : null;
   const step = stepOf(join, words);
   return step === null ? null : [...steps, step];
+}
+
+/** git reads whose answer is the checkout's alone. `shortlog` reads stdin; `name-rev` and `for-each-ref` are too rare to keep. */
+const STEADY_READS = new Set(['blame', 'cat-file', 'describe', 'diff', 'grep', 'log', 'ls-files', 'ls-tree', 'merge-base', 'rev-list', 'rev-parse', 'show', 'status']);
+
+const STEADY_OPTION = new RegExp(`^(?:--|-\\d+|-[nsbpw]|-sb|-u(?:no|normal|all)?|-U\\d+|--(?:${[
+  'abbrev', 'abbrev-commit', 'abbrev-ref', 'all', 'branch', 'branches', 'cached', 'count', 'decorate', 'first-parent', 'follow', 'full-name', 'graph',
+  'is-inside-work-tree', 'left-right', 'max-count', 'merges', 'name-only', 'name-status', 'no-color', 'no-merges', 'no-patch', 'no-renames', 'numstat',
+  'oneline', 'others', 'patch', 'porcelain', 'remotes', 'reverse', 'short', 'shortstat', 'show-toplevel', 'staged', 'stat', 'summary', 'tags', 'unified',
+  'untracked-files', 'verify',
+].join('|')})(?:=[\\w.]*)?)$`);
+
+/**
+ * Whether a git call's answer stays the same while nothing in the checkout changes. Only options known to hold to that
+ * are taken: a date such as `--since=yesterday` or `%ar` moves with the clock, and `-C` reads another folder.
+ */
+export function steadyGitRead(args: readonly string[]): boolean {
+  const [subcommand, ...rest] = args;
+  if (!STEADY_READS.has(subcommand)) return false;
+  return rest.every((arg) => !arg.startsWith('-') || STEADY_OPTION.test(arg) || (/^--(?:format|pretty)=/.test(arg) && !/%[acg][rhd]|%C|human|relative/.test(arg)));
 }

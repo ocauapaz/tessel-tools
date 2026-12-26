@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, promises as fs, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import type { RepoExec } from './code-map.js';
-import { windowsGit } from './git-program.js';
+import { gitProgram } from './git-program.js';
 
 /**
  * The folder the code tools work in, and the only one their file tools reach:
@@ -70,7 +70,7 @@ function mayHoldLink(root: string, absolute: string): boolean {
 
 export function runGit(cwd: string, args: readonly string[], signal?: AbortSignal): Promise<RepoExec> {
   return new Promise((resolve, reject) => {
-    execFile((process.platform === 'win32' ? windowsGit() : null) ?? 'git', [...args], { cwd, maxBuffer: GIT_MAX_BUFFER, windowsHide: true, signal, encoding: 'utf8' }, (error, stdout, stderr) => {
+    execFile(gitProgram(), [...args], { cwd, maxBuffer: GIT_MAX_BUFFER, windowsHide: true, signal, encoding: 'utf8' }, (error, stdout, stderr) => {
       if (error && typeof (error as { code?: unknown }).code !== 'number') {
         reject(error);
         return;
@@ -104,15 +104,18 @@ export function createWorkspace(rootFolder: string): Workspace {
   };
 }
 
-/** Writes a file whole: to a temporary file beside it first, so a reader never sees half of it. */
-export async function writeWhole(file: string, text: string): Promise<void> {
-  await fs.mkdir(path.dirname(file), { recursive: true });
+/**
+ * Writes a file whole: to a temporary file beside it first, so a reader never sees half of it. In this thread, as the
+ * reads: the four trips to Node's file threads cost more than the write.
+ */
+export function writeWhole(file: string, text: string): void {
+  mkdirSync(path.dirname(file), { recursive: true });
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   try {
-    await fs.writeFile(temporary, text, 'utf8');
-    await fs.rename(temporary, file);
+    writeFileSync(temporary, text, 'utf8');
+    renameSync(temporary, file);
   } catch (error) {
-    await fs.rm(temporary, { force: true }).catch(() => {});
+    rmSync(temporary, { force: true });
     throw error;
   }
 }

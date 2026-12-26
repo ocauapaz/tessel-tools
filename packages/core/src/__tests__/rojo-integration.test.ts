@@ -167,6 +167,34 @@ describe('RojoIntegration', () => {
     await resolve(true);
     expect(sourcemapRuns).toBe(4);
   });
+  test('after a structural change one run of rojo answers for scripts too, for as long as the project is the same', async () => {
+    const root = project({
+      'default.project.json': '{"name":"Foo","tree":{"$className":"DataModel","ServerScriptService":{"$path":"src"}}}',
+      'src/Main.server.luau': '',
+    });
+    roots.push(root);
+    const asked: string[] = [];
+    const run: RojoRunner = async (args) => {
+      if (args[0] === '--version') return 'Rojo 7.6.1';
+      asked.push(args.includes('--include-non-scripts') ? 'whole' : 'scripts');
+      return JSON.stringify(sourcemap);
+    };
+    const rojo = new RojoIntegration(deps(run));
+    await rojo.link('place:1', path.join(root, 'default.project.json'));
+    const link = rojo.linkFor('place:1')!;
+    const door = { op: 'remove' as const, path: 'game.ServerScriptService.Door', className: 'Part', uniquePath: true, descendants: 0, scripts: [] };
+    const plan = () => rojo.planStructure(link, [], [door]);
+    const write = () => rojo.resolve(link, ['ServerScriptService', 'Main'], 'Script', true, { fresh: true });
+    await plan();
+    await plan();
+    expect(asked).toEqual(['scripts', 'whole']);
+    // A file a build or a person adds: the write that comes next reads the map once, and the next plan takes it.
+    fs.writeFileSync(path.join(root, 'src', 'New.luau'), 'return 1\n');
+    expect(await write()).toMatchObject({ persistence: 'file', relativeFile: path.join('src', 'Main.server.luau') });
+    await plan();
+    await write();
+    expect(asked).toEqual(['scripts', 'whole', 'whole']);
+  });
   test('resolve re-runs rojo for every write when the project has no fingerprint', async () => {
     const root = project({ 'default.project.json': '{"name":"Foo","syncRules":[],"tree":{"$className":"DataModel"}}', 'src/Main.server.luau': '' });
     roots.push(root);

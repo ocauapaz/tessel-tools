@@ -2,9 +2,11 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
 import { PIPE_GRACE_MS, PIPE_QUIET_MS } from './child-end.js';
+import type { GitAnswers } from './git-answers.js';
 import { windowsGit } from './git-program.js';
-import { plainCommand, type PlainStep } from './plain-command.js';
-import { KEPT_CHARS, nodeShellSpawn, plainStderr, runProcess, shellInvocation, warmShellScript, type Captured } from './shell-process.js';
+import { plainCommand, steadyGitRead } from './plain-command.js';
+import { runPlainSteps } from './plain-run.js';
+import { HEAD_KEPT_CHARS, KEPT_CHARS, nodeShellSpawn, plainStderr, runProcess, shellInvocation, warmShellScript, type Captured } from './shell-process.js';
 import { createWarmShells, type WarmShells } from './warm-shell.js';
 import { windowsShell } from './windows-shell.js';
 
@@ -39,12 +41,6 @@ type Stream = { head: string; tail: string; chars: number };
 
 const streamOf = (tail: string, whole: Captured['stdoutWhole']): Stream => ({ head: whole?.head ?? tail, tail, chars: whole?.chars ?? tail.length });
 
-const joined = (first: Stream, next: Stream): Stream => ({
-  head: first.chars > first.head.length ? first.head : first.head + next.head,
-  tail: (first.tail + next.tail).slice(-KEPT_CHARS),
-  chars: first.chars + next.chars,
-});
-
 function killTree(pid: number): Promise<void> {
   if (process.platform === 'win32') {
     return new Promise((resolve) => execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve()));
@@ -76,52 +72,40 @@ export const disposeShells = (): void => warmShells?.dispose();
 
 const shown = ({ head, tail, chars }: Stream): string => cutStream({ head: head.trimEnd(), tail: tail.trimEnd(), chars });
 
-const GIT_AT_ONCE = 4;
-
-/** The steps of a plain command line in turn, with the exit code PowerShell gives the line: the last step's that ran. */
-async function runSteps(steps: readonly PlainStep[], git: (args: readonly string[]) => Promise<Captured>): Promise<Omit<ShellResult, 'seconds'>> {
-  let stdout: Stream = { head: '', tail: '', chars: 0 };
-  let stderr = stdout;
-  let code: number | null = 0;
-  // Each step only reads, so those that run in any case start ahead of their turn, at most GIT_AT_ONCE at a time.
-  const running = new Map<PlainStep, Promise<Captured>>();
-  for (const [index, step] of steps.entries()) {
-    for (const ahead of steps.slice(index, index + GIT_AT_ONCE)) {
-      if (ahead.run === 'git' && ahead.join === ';' && !running.has(ahead)) running.set(ahead, git(ahead.args));
-    }
-    if (step.join !== ';' && (step.join === '&&') !== (code === 0)) continue;
-    if (step.run === 'echo') {
-      const line = `${step.args.join('\n')}\n`;
-      stdout = joined(stdout, { head: line, tail: line, chars: line.length });
-      code = 0;
-      continue;
-    }
-    const result = await (running.get(step) ?? git(step.args));
-    if (result.startError !== undefined) throw new Error(result.startError);
-    stdout = joined(stdout, streamOf(result.stdout, result.stdoutWhole));
-    stderr = joined(stderr, streamOf(result.stderr, result.stderrWhole));
-    code = result.code;
-    if (result.timedOut) return { code, stdout: shown(stdout), stderr: shown(stderr), timedOut: true };
-  }
-  return { code, stdout: shown(stdout), stderr: shown(stderr), timedOut: false };
+/** One git read of a command line, by an answer kept from before when the checkout has not changed since. */
+async function keptGit(answers: GitAnswers, args: readonly string[], run: () => Promise<Captured>): Promise<Captured> {
+  let own: Captured | undefined;
+  const { code, stdout, stderr } = await answers.run(args, undefined, async () => {
+    own = await run();
+    // Whole streams, or none that is kept: one longer than its start here is longer than any answer kept.
+    return { code: own.code ?? -1, stdout: own.stdoutWhole?.head ?? own.stdout, stderr: own.stderrWhole?.head ?? own.stderr };
+  });
+  const whole = (text: string) => ({ head: text.slice(0, HEAD_KEPT_CHARS), chars: text.length });
+  return own ?? {
+    code, stdout: stdout.slice(-KEPT_CHARS), stderr: stderr.slice(-KEPT_CHARS), timedOut: false, cancelled: false,
+    stdoutWhole: whole(stdout), stderrWhole: whole(stderr),
+  };
 }
 
 /**
  * Runs one command line to its end or its timeout; the timeout stops the command and everything it started. On
  * Windows a line of git reads and echoes runs without a shell; any other runs in a PowerShell that already started when one waits, and each runs one command, so no state
  * passes between commands. It answers when the command ends, also when a process the command left running still holds
- * its output open.
+ * its output open. `gitAnswers` keeps the answers of git's reads in `cwd`.
  */
-export async function runShell(command: string, cwd: string, timeoutSeconds: number): Promise<ShellResult> {
+export async function runShell(command: string, cwd: string, timeoutSeconds: number, gitAnswers?: GitAnswers): Promise<ShellResult> {
   const started = Date.now();
   const deps = { spawn: nodeShellSpawn, killTree, env: process.env };
   const run = (use: typeof deps, file: string, args: readonly string[], marker?: string): Promise<Captured> =>
     runProcess(use, file, args, cwd, Math.max(1, started + timeoutSeconds * 1000 - Date.now()), undefined, PIPE_GRACE_MS, PIPE_QUIET_MS, marker);
   const git = process.platform === 'win32' ? windowsGit() : null;
   const steps = git === null ? null : plainCommand(command, { chains: windowsShell().file.endsWith('pwsh.exe') });
-  if (git !== null && steps !== null) return { ...await runSteps(steps, (args) => run(deps, git, args)), seconds: (Date.now() - started) / 1000 };
   let result: Captured;
-  if (process.platform === 'win32') {
+  if (git !== null && steps !== null) {
+    result = await runPlainSteps(steps, (args) => (gitAnswers !== undefined && steadyGitRead(args)
+      ? keptGit(gitAnswers, args, () => run(deps, git, args))
+      : run(deps, git, args)));
+  } else if (process.platform === 'win32') {
     const waiting = warm()?.take(process.env) ?? null;
     const cold = shellInvocation(command, 'win32', windowsShell().file, waiting?.marker);
     result = waiting === null

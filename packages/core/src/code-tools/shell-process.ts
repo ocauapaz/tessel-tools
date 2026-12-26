@@ -123,7 +123,50 @@ export type Captured = {
   pid?: number;
   /** The end marker came before the process exited: it settles once the process has exited. */
   exited?: Promise<void>;
+  /** The command still runs, as a job of who took it (`HandOver`): this is its output so far. */
+  handedOver?: true;
+  /** `RunningProcess.stop` ended it. */
+  stopped?: true;
 };
+
+/** A command that goes on after the call that started it answered. */
+export type RunningProcess = Readonly<{
+  pid: number;
+  /** Its output up to now, as a result; `ended` has all of it again, from the start. */
+  soFar(): Captured;
+  /** Its result, once it ends: by itself, by `stop` or by the call's own signal. It never rejects. */
+  ended: Promise<Captured>;
+  /** Stops it and all it started; `ended` then says `stopped`. */
+  stop(): void;
+}>;
+
+/** When a call stops waiting for its command, which goes on as a job. */
+export type HandOver = Readonly<{
+  afterMs: number;
+  /** Takes the running command: true, and the call answers now; false when there is no room, and it is offered again. */
+  take(job: RunningProcess): boolean;
+  /** How long until a refused command is offered again. */
+  retryMs?: number;
+}>;
+
+const HAND_OVER_RETRY_MS = 1_000;
+
+/** How long a stop waits for its kill before it stops waiting for the output: Windows' taskkill takes 0.3 to 3 s. */
+const KILL_WAIT_MS = 5_000;
+
+/**
+ * Offers `job` once its time is over, and again until it is taken, which calls `taken`, or until `refused` says that the
+ * command stops instead. Returns what ends the offers.
+ */
+export function offerJob(handOver: HandOver, job: () => RunningProcess, taken: () => void, refused: () => boolean): () => void {
+  let timer: NodeJS.Timeout;
+  const offer = (): void => {
+    if (handOver.take(job())) taken();
+    else if (!refused()) timer = setTimeout(offer, handOver.retryMs ?? HAND_OVER_RETRY_MS);
+  };
+  timer = setTimeout(offer, handOver.afterMs);
+  return () => clearTimeout(timer);
+}
 
 /** The text without an end marker's lines, and how many characters they took. */
 function withoutMarker(text: string, line: RegExp): { text: string; removed: number } {
@@ -140,10 +183,14 @@ function withoutMarker(text: string, line: RegExp): { text: string; removed: num
  * With `marker` (`powerShellRunner`) it ends as soon as the marker closed both streams, without waiting for the
  * process to exit; the marker never shows in the output. PowerShell writes its own errors to a redirected stderr only
  * as it exits (a `#< CLIXML` block), so a stderr that holds one still waits for the end.
+ *
+ * With `handOver` the time limit counts only while `handOver` refuses the command: the call answers when the command
+ * ends or, `handedOver`, when `handOver` takes it. A command handed over goes on with the same buffers, so its end holds
+ * its whole output; `signal` still stops it.
  */
 export function runProcess(
   deps: ProcessDeps, file: string, args: readonly string[], cwd: string, limitMs: number, signal: AbortSignal | undefined,
-  graceMs: number = PIPE_GRACE_MS, quietMs?: number, marker?: string,
+  graceMs: number = PIPE_GRACE_MS, quietMs?: number, marker?: string, handOver?: HandOver,
 ): Promise<Captured> {
   if (marker !== undefined && !END_MARKER.test(marker)) throw new Error(`not an end marker: ${marker}`);
   const outEnd = marker === undefined ? undefined : new RegExp(`\\n${marker}:(-?\\d+)\\n`);
@@ -163,16 +210,35 @@ export function runProcess(
       resolve({ code: null, stdout, stderr, timedOut, cancelled: false, startError: error instanceof Error ? error.message : String(error) });
       return;
     }
+    const limitAt = performance.now() + limitMs;
     let settled = false;
+    let stopped = false;
+    let endOffers = (): void => undefined;
+    /** Takes the end: the call itself, or, once handed over, the job. */
+    let answer: (result: Captured) => void = resolve;
     // Only the timer and the abort call it, both after `watch` below exists.
     const stop = (): void => {
-      if (child.pid !== undefined) void deps.killTree(child.pid).catch(() => undefined);
-      watch.killed();
+      // An offer while the kill works would call a stopped command a running job.
+      endOffers();
+      watch.stopping();
+      if (child.pid === undefined) {
+        watch.killed();
+        return;
+      }
+      // The wait for its output starts once the kill is done: the quiet limit is shorter than a taskkill, so the call
+      // ended with the process alive and said that something else held its output.
+      const late = setTimeout(() => watch.killed(), KILL_WAIT_MS);
+      void deps.killTree(child.pid).catch(() => undefined).then(() => {
+        clearTimeout(late);
+        watch.killed();
+      });
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, limitMs);
+    const limit = handOver === undefined
+      ? setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, limitMs)
+      : undefined;
     signal?.addEventListener("abort", stop, { once: true });
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
@@ -197,9 +263,10 @@ export function runProcess(
     const finish = (result: Captured): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(limit);
+      endOffers();
       signal?.removeEventListener("abort", stop);
-      resolve(result);
+      answer(stopped ? { ...result, stopped: true } : result);
     };
     const markerEnd = (): void => {
       if (settled || outEnd === undefined || errEnd === undefined) return;
@@ -221,6 +288,23 @@ export function runProcess(
       ...cleaned(),
       ...(child.pid === undefined ? {} : { pid: child.pid }),
     }), graceMs, quietMs);
+    // A child with no pid did not start: its error comes next.
+    const pid = child.pid;
+    if (handOver !== undefined && pid !== undefined) {
+      const soFar = (): Captured => ({ code: null, timedOut: false, cancelled: false, pid, ...cleaned() });
+      let end!: (result: Captured) => void;
+      const ended = new Promise<Captured>((settle) => { end = settle; });
+      const job: RunningProcess = { pid, soFar, ended, stop: () => { stopped = true; stop(); } };
+      endOffers = offerJob(handOver, () => job, () => {
+        answer = end;
+        resolve({ ...soFar(), handedOver: true });
+      }, () => {
+        if (performance.now() < limitAt) return false;
+        timedOut = true;
+        stop();
+        return true;
+      });
+    }
   });
 }
 

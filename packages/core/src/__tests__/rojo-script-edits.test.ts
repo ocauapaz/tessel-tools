@@ -7,6 +7,7 @@ import nativeFs from 'fs';
 import os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import { autoClock } from './auto-clock.js';
 import { BridgeService } from '../bridge-service.js';
 import { RojoIntegration } from '../rojo/index.js';
 import { sourceRevision } from '../rojo/source-revision.js';
@@ -143,6 +144,7 @@ describe('script edits on a Rojo-linked place', () => {
   });
 
   test('Rojo not delivering: file saved, sync pending, Studio never written', async () => {
+    autoClock();
     const { tools, calls, file } = await setup('local x = 1\n');
     const result = body(await tools.editScriptLines('game.ServerScriptService.Main', 'x = 1', 'x = 2'));
     expect(fs.readFileSync(file, 'utf8')).toBe('local x = 2\n');
@@ -151,9 +153,10 @@ describe('script edits on a Rojo-linked place', () => {
     expect(result.readBackRevision).toBeUndefined();
     expect(result.hint).toMatch(/rojo serve/);
     expect(studioWrites(calls)).toEqual([]);
-  }, 15_000);
+  });
 
   test('a pending sync while a playtest runs names the playtest, not Rojo', async () => {
+    autoClock();
     const { tools } = await setup('local x = 1\n');
     const internals = tools as unknown as { bridge: BridgeService; _briefRoles: unknown };
     jest.spyOn(internals.bridge, 'resolveTarget').mockReturnValue({ ok: true, mode: 'single', targetInstanceId: 'place:1', targetRole: 'edit' } as never);
@@ -163,7 +166,7 @@ describe('script edits on a Rojo-linked place', () => {
     expect(result.hint).toMatch(/A playtest is running in this Studio/);
     expect(result.hint).toMatch(/Rojo is not the problem/);
     expect(result.hint).not.toMatch(/rojo serve|Rojo plugin/);
-  }, 15_000);
+  });
 
   test('Studio changing on its own after the write is diverged', async () => {
     const { tools } = await setup('local x = 1\n', { studioAfter: ['someone typed\n'] });

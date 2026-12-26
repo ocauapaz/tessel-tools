@@ -30,11 +30,20 @@ interface RuntimeLogEntry {
 const MAX_BYTES = 64 * 1024;
 const HARD_ENTRY_CAP = 50_000;
 
-const entries: RuntimeLogEntry[] = [];
+/** What a newer runtime in this DataModel takes over, so the sequence numbers callers hold as cursors stay good. */
+interface LogState {
+	entries: RuntimeLogEntry[];
+	totalBytes: number;
+	totalDropped: number;
+	nextSeq: number;
+}
+
+let entries: RuntimeLogEntry[] = [];
 let totalBytes = 0;
 let totalDropped = 0;
 let nextSeq = 1;
 let installed = false;
+let connection: RBXScriptConnection | undefined;
 
 function levelTag(t: Enum.MessageType): LogLevel {
 	if (t === Enum.MessageType.MessageWarning) return "WARN";
@@ -134,17 +143,26 @@ function seedRuntimeHistory(): void {
 	}
 }
 
-function install(): void {
+function install(kept?: LogState): void {
 	if (installed) return;
 	if (!RunService.IsStudio()) return;
 	installed = true;
 	// Every peer can emit startup logs before the plugin finishes loading.
 	// Seed from per-DataModel LogHistory so get_runtime_logs can still see them;
 	// edit history is bounded to the current Studio process above.
-	seedRuntimeHistory();
-	LogService.MessageOut.Connect((msg, t, context?: Record<string, unknown>) => {
+	// A runtime before this one has read that history already.
+	if (kept !== undefined) ({ entries, totalBytes, totalDropped, nextSeq } = kept);
+	else seedRuntimeHistory();
+	connection = LogService.MessageOut.Connect((msg, t, context?: Record<string, unknown>) => {
 		pushEntry(msg, t, undefined, context);
 	});
+}
+
+/** Ends the capture, for a newer runtime that goes on with what this one holds. */
+function stop(): LogState {
+	connection?.Disconnect();
+	connection = undefined;
+	return { entries, totalBytes, totalDropped, nextSeq };
 }
 
 function detectPeer(): "edit" | "server" | "client" {
@@ -205,6 +223,7 @@ function query(opts: QueryOptions, capturedBy: string): QueryResult {
 
 export = {
 	install,
+	stop,
 	detectPeer,
 	query,
 };

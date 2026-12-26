@@ -104,6 +104,9 @@ const STRUCTURED_OBJECT_SCHEMA = {
   additionalProperties: true,
 } as const;
 
+/** Maps keyed by names the game chose (get_attributes, a log entry's data): none of those names is this server's. */
+const GAME_KEYED_MAPS = new Set(['attributes', 'data']);
+
 function compactPublicValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(compactPublicValue);
   if (!value || typeof value !== 'object') return value;
@@ -111,7 +114,7 @@ function compactPublicValue(value: unknown): unknown {
   const compact: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value)) {
     if (child === undefined || INTERNAL_RESULT_KEYS.has(key)) continue;
-    compact[key] = compactPublicValue(child);
+    compact[key] = GAME_KEYED_MAPS.has(key) ? child : compactPublicValue(child);
   }
   return compact;
 }

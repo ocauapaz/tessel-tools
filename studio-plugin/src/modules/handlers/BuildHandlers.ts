@@ -477,11 +477,17 @@ function prepareLiveSet(state: BuildState, target: Instance, step: Step, index: 
 	const position = readVector(step.position, index, op, "position");
 	const rotation = readVector(step.rotation, index, op, "rotation");
 	if (position || rotation) {
-		const before = currentPivot(target, index, op);
-		const after = placement(before, position, rotation);
+		requirePlaceable(target, index, op);
+		// Read when the step applies: an earlier step of the batch may have moved this instance or what it is in.
+		let before: CFrame | undefined;
 		state.actions.push({
-			apply: () => applyPivot(target, after),
-			undo: () => applyPivot(target, before),
+			apply: () => {
+				before = currentPivot(target, index, op);
+				applyPivot(target, placement(before, position, rotation));
+			},
+			undo: () => {
+				if (before !== undefined) applyPivot(target, before);
+			},
 		});
 	}
 

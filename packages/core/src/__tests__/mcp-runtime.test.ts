@@ -75,6 +75,18 @@ describe('MCP v2 tool runtime', () => {
     ]);
   });
 
+  test('keeps what a game named in its attributes and log data, whatever the name', () => {
+    const answer = {
+      attributes: { debug: { value: true, type: 'boolean' }, requestId: { value: 'a', type: 'string' } },
+      entries: [{ message: 'hit', data: { diagnostics: 1, connectedAt: 2 } }],
+    };
+    const result = normalizeToolResult({
+      content: [{ type: 'text', text: JSON.stringify({ ...answer, debug: 'host', nested: { requestId: 'host' } }) }],
+    }, 'modern');
+
+    expect(result.structuredContent).toEqual({ ...answer, nested: {} });
+  });
+
   test('preserves public empty collections and null values', () => {
     const result = normalizeToolResult({
       content: [{

@@ -24,7 +24,7 @@ function waitForBridge(config: { service: Instance; bridgeName: string }, timeou
 	const deadline = tick() + timeoutSec;
 	let bridge = findBridge(config);
 	while (!bridge && tick() < deadline) {
-		task.wait(0.05);
+		task.wait();
 		bridge = findBridge(config);
 	}
 	return bridge;

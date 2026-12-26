@@ -666,8 +666,7 @@ function findAndReplaceInScripts(requestData: Record<string, unknown>) {
 	function processInstance(instance: Instance) {
 		if (hitLimit) return;
 
-		const matchesClass = classFilter === undefined
-			|| instance.ClassName.lower().find(classFilter.lower())[0] !== undefined;
+		const matchesClass = classFilter === undefined || instance.ClassName === classFilter;
 		if (instance.IsA("LuaSourceContainer") && matchesClass) {
 			scriptsSearched++;
 			const source = readScriptSource(instance);

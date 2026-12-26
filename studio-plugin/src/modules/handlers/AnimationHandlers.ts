@@ -1,5 +1,6 @@
 import Utils from "../Utils";
 import Recording from "../Recording";
+import { placeChanges } from "../PlaceChanges";
 import { sourceRevision } from "../SourceRevision";
 
 const { getInstancePath, resolveInstance, resolveParentAndName, getInstanceReference, readScriptSource } = Utils;
@@ -2096,34 +2097,43 @@ function animationBuildRig(requestData: Data) {
 	if (plan.replaceImporter === true && !importer) return { error: `${path} has no importer's rig to replace. Nothing was changed.`, errorCode: "no_importer_rig" };
 	const recordingId = beginRecording(`Rig ${model.Name}`);
 	if (recordingId === undefined) {
-		return { error: "Studio could not start an undo step, as it cannot while a playtest runs. Nothing was changed.", errorCode: "recording_unavailable" };
+		return { error: "Studio could not start an undo step. Nothing was changed.", errorCode: "recording_unavailable" };
 	}
 	const removed: string[] = [];
+	const changes = placeChanges();
+	const attribute = (target: Instance, name: string, value: AttributeValue | undefined) => {
+		const previous = savedAttribute(target, name);
+		changes.run(() => saveAttribute(target, name, value), () => saveAttribute(target, name, previous));
+	};
 	const [applied, applyError] = pcall(() => {
+		// Studio clears it with the part taken out, so it goes back last, once that part is in the model again.
+		changes.set(model, "PrimaryPart", model.PrimaryPart);
 		// Out with what this rig replaces.
 		if (plan.replaceImporter === true && importer) {
-			for (const motor of importer.motors) motor.Destroy();
-			for (const poses of importer.initialPoses) if (poses.Parent) poses.Destroy();
-			for (const controller of importer.controllers) controller.Destroy();
+			for (const motor of importer.motors) changes.remove(motor);
+			for (const poses of importer.initialPoses) if (poses.Parent) changes.remove(poses);
+			for (const controller of importer.controllers) changes.remove(controller);
 			if (importer.root) removed.push(`${importer.motors.size()} Motor6Ds`, importer.root.Name);
 			if (importer.initialPoses.size() > 0) removed.push("InitialPoses");
 			removed.push("AnimationController");
-			if (importer.root) importer.root.Destroy();
+			if (importer.root) changes.remove(importer.root);
 		}
 		if (plan.rebuild === true) {
 			let joints = 0;
 			for (const descendant of model.GetDescendants()) {
 				if (descendant.IsA("Motor6D") || descendant.IsA("AnimationConstraint")) {
-					descendant.Destroy();
+					changes.remove(descendant);
 					joints += 1;
 				}
 			}
 			for (const weld of pieces.welds) {
-				if (savedAttribute(weld.instance, MADE_WELD_ATTRIBUTE) === true && weld.instance.Parent) weld.instance.Destroy();
+				if (savedAttribute(weld.instance, MADE_WELD_ATTRIBUTE) === true && weld.instance.Parent) changes.remove(weld.instance);
 			}
 			removed.push(`the ${joints} joints rig built before`);
 		}
 		const parts = model.GetDescendants().filter((descendant): descendant is BasePart => descendant.IsA("BasePart"));
+		// The new joints settle the parts on their own positions: each is kept, to go back to exactly.
+		for (const part of parts) changes.set(part, "CFrame", part.CFrame);
 
 		// The root.
 		const rootPlan = plan.root as Data;
@@ -2131,27 +2141,30 @@ function animationBuildRig(requestData: Data) {
 		if (typeIs(rootPlan.make, "table")) {
 			const make = rootPlan.make as Data;
 			const existing = parts.filter((part) => part.Name === ROOT_PART_NAME);
-			const made = existing.size() === 1 && savedAttribute(existing[0], MADE_ROOT_ATTRIBUTE) === true ? existing[0] : new Instance("Part");
-			made.Name = ROOT_PART_NAME;
+			const kept = existing.size() === 1 && savedAttribute(existing[0], MADE_ROOT_ATTRIBUTE) === true;
+			const made = kept ? existing[0] : new Instance("Part");
+			changes.set(made, "Name", ROOT_PART_NAME);
 			const size = make.size as number[];
-			made.Size = new Vector3(size[0], size[1], size[2]);
-			made.CFrame = cframeFrom(make.cframe, "the root's CFrame");
-			made.Transparency = 1;
-			saveAttribute(made, MADE_ROOT_ATTRIBUTE, true);
-			made.Parent = model;
-			if (!parts.includes(made)) parts.push(made);
+			changes.set(made, "Size", new Vector3(size[0], size[1], size[2]));
+			changes.set(made, "CFrame", cframeFrom(make.cframe, "the root's CFrame"));
+			changes.set(made, "Transparency", 1);
+			attribute(made, MADE_ROOT_ATTRIBUTE, true);
+			if (!kept) {
+				changes.add(made, model);
+				parts.push(made);
+			} else changes.set(made, "Parent", model);
 			root = made;
 		} else {
 			root = partNamed(parts, rootPlan.name);
 		}
 		for (const part of parts) {
-			part.Anchored = part === root && plan.rootAnchored === true;
-			part.CanCollide = part === root;
-			part.Massless = part !== root;
+			changes.set(part, "Anchored", part === root && plan.rootAnchored === true);
+			changes.set(part, "CanCollide", part === root);
+			changes.set(part, "Massless", part !== root);
 		}
-		model.PrimaryPart = root;
+		changes.set(model, "PrimaryPart", root);
 		// Where the import's origin sits in the root, which moves with the model.
-		if (typeIs(plan.origin, "table")) saveAttribute(model, RIG_ORIGIN_ATTRIBUTE, root.CFrame.ToObjectSpace(cframeFrom(plan.origin, "the import's origin")));
+		if (typeIs(plan.origin, "table")) attribute(model, RIG_ORIGIN_ATTRIBUTE, root.CFrame.ToObjectSpace(cframeFrom(plan.origin, "the import's origin")));
 
 		// The joints, each in the part it moves, as Roblox's own rigs keep them.
 		for (const entry of plan.joints as Data[]) {
@@ -2163,7 +2176,7 @@ function animationBuildRig(requestData: Data) {
 			motor.C1 = cframeFrom(entry.c1, `${entry.name}'s C1`);
 			motor.Part0 = part0;
 			motor.Part1 = part1;
-			motor.Parent = part1;
+			changes.add(motor, part1);
 		}
 		for (const entry of plan.welds as Data[]) {
 			const part0 = partNamed(parts, entry.part0);
@@ -2173,7 +2186,7 @@ function animationBuildRig(requestData: Data) {
 			weld.Part0 = part0;
 			weld.Part1 = part1;
 			saveAttribute(weld, MADE_WELD_ATTRIBUTE, true);
-			weld.Parent = part1;
+			changes.add(weld, part1);
 		}
 
 		// The controller, with its Animator.
@@ -2182,28 +2195,31 @@ function animationBuildRig(requestData: Data) {
 		let controller: Humanoid | AnimationController | undefined = className === "Humanoid" ? model.FindFirstChildOfClass("Humanoid") : model.FindFirstChildOfClass("AnimationController");
 		if (!controller) {
 			controller = className === "Humanoid" ? new Instance("Humanoid") : new Instance("AnimationController");
-			controller.Parent = model;
+			changes.add(controller, model);
 		}
 		if (controller.IsA("Humanoid")) {
-			controller.RigType = Enum.HumanoidRigType.R15;
-			controller.HipHeight = controllerPlan.hipHeight as number;
+			changes.set(controller, "RigType", Enum.HumanoidRigType.R15);
+			changes.set(controller, "HipHeight", controllerPlan.hipHeight as number);
 			// A body without R15's neck would die at once; it keeps its joints when it does.
-			controller.RequiresNeck = false;
-			controller.BreakJointsOnDeath = false;
+			changes.set(controller, "RequiresNeck", false);
+			changes.set(controller, "BreakJointsOnDeath", false);
 			// A Humanoid finds its HumanoidRootPart once it is in the model.
 			for (let frame = 0; frame < 10 && controller.RootPart === undefined; frame++) task.wait();
 		}
-		if (!controller.FindFirstChildOfClass("Animator")) new Instance("Animator").Parent = controller;
+		if (!controller.FindFirstChildOfClass("Animator")) changes.add(new Instance("Animator"), controller);
 
-		saveAttribute(model, RIG_ATTRIBUTE, plan.declarations as string);
-		saveAttribute(model, RIG_REVISION_ATTRIBUTE, undefined);
+		attribute(model, RIG_ATTRIBUTE, plan.declarations as string);
+		attribute(model, RIG_REVISION_ATTRIBUTE, undefined);
 		const reading = readModelRig({ model, controller });
 		if ("error" in reading) error(reading.error, 0);
-		saveAttribute(model, RIG_REVISION_ATTRIBUTE, reading.revision);
+		attribute(model, RIG_REVISION_ATTRIBUTE, reading.revision);
 	});
 	if (!applied) {
+		const left = changes.undo();
 		finishRecording(recordingId, false);
-		return { error: `Rigging ${path} failed: ${tostring(applyError)}. Nothing was changed.` };
+		return {
+			error: `Rigging ${path} failed: ${tostring(applyError)}. ${left.size() === 0 ? "Nothing was changed." : `Putting the model back was incomplete: ${left.join("; ")}`}`,
+		};
 	}
 	finishRecording(recordingId, true);
 
@@ -2239,7 +2255,7 @@ function animationDeclareRig(requestData: Data) {
 	if (!typeIs(declarations, "string") || declarations === "") return { error: "declarations must be the TesselRig JSON text.", errorCode: "invalid_arguments" };
 	const recordingId = beginRecording(`Declare ${target.model.Name}'s rig`);
 	if (recordingId === undefined) {
-		return { error: "Studio could not start an undo step, as it cannot while a playtest runs. Nothing was changed.", errorCode: "recording_unavailable" };
+		return { error: "Studio could not start an undo step. Nothing was changed.", errorCode: "recording_unavailable" };
 	}
 	const [applied, applyError] = pcall(() => saveAttribute(target.model, RIG_ATTRIBUTE, declarations));
 	finishRecording(recordingId, applied);

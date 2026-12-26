@@ -786,8 +786,10 @@ function solveLimb(
  * Solves every grip: the left hand held on the weapon's handle. The weapon is
  * posed as it plays, after every aimAt, so a right arm placed by aimAt
  * carries the grip with it. Between two keys that both grip, the handle
- * moves, so the arm is solved again every plantedStepSeconds. Returns how
- * many keys that added.
+ * moves, so the arm is solved again every gripStepSeconds. Where a limb is
+ * planted between the same two keys, that is twice for each of its solves, on
+ * the same times, so the two share their keyframes. Returns how many keys that
+ * added.
  */
 function resolveGrips(
   keyframes: ParsedKeyframe[],
@@ -838,7 +840,10 @@ function resolveGrips(
     const before = grips[index - 1];
     if (before && keyed[keyed.indexOf(before.keyframe) + 1] === keyframe) {
       const span = keyframe.time - before.keyframe.time;
-      const steps = Math.ceil(span / POSE_LIMITS.gripStepSeconds - 1e-9);
+      const plantedSteps = Math.ceil(span / POSE_LIMITS.plantedStepSeconds - 1e-9);
+      const plantedAt = round(before.keyframe.time + span / plantedSteps);
+      const beside = plantedSteps > 1 && keyframes.some((candidate) => Math.abs(candidate.time - plantedAt) < 1e-9);
+      const steps = beside ? 2 * plantedSteps : Math.ceil(span / POSE_LIMITS.gripStepSeconds - 1e-9);
       for (let step = 1; step < steps; step += 1) {
         const time = round(before.keyframe.time + (span * step) / steps);
         // The grip eases from one hold to the next along the handle.
@@ -1048,13 +1053,15 @@ function easedTime(style: PoseEasingStyle, direction: PoseEasingDirection, progr
  *
  * An in-between keys only its own joint, so every other joint moves as
  * written. Returns the keyframes with the in-betweens merged in, and how many
- * it added.
+ * it added. `held` is how many keyframes the planted limbs and the grip have
+ * added before, for a refusal to name them.
  */
 function splitTurns(
   keyframes: ParsedKeyframe[],
   animationEasing: ParsedJoint['easing'],
   rig: Rig,
   issues: Issues,
+  held: number,
 ): { keyframes: ParsedKeyframe[]; added: number } {
   const extra: ParsedKeyframe[] = [];
   let added = 0;
@@ -1128,7 +1135,10 @@ function splitTurns(
   }
   const merged = [...keyframes, ...extra].sort((a, b) => a.time - b.time);
   if (merged.length > POSE_LIMITS.maxKeyframes) {
-    issues.add('keyframes', `with the in-betweens its turns over ${POSE_LIMITS.maxTurnPerSegment}° need, it would have ${merged.length} keyframes; at most ${POSE_LIMITS.maxKeyframes}`);
+    const turns = `with the in-betweens its turns over ${POSE_LIMITS.maxTurnPerSegment}° need, `;
+    issues.add('keyframes', `${added > 0 ? turns : ''}it would have ${merged.length} keyframes; at most ${POSE_LIMITS.maxKeyframes}${held > 0
+      ? `. ${held} of them hold a planted limb (solved every 1/30 s) or a grip (every 1/60 s): hold for a shorter time, or make the animation shorter`
+      : ''}`);
   }
   return { keyframes: merged, added };
 }
@@ -1322,6 +1332,7 @@ export function compilePoseAnimation(input: unknown, model?: Rig): PoseCompileRe
   const complete = Array.isArray(described) && keyframes.length === described.length;
   let solvedBy = new Map<string, string>();
   let inBetweenCount = 0;
+  const written = keyframes.length;
   if (rig && issues.count === 0) {
     const resolved = resolveAimAt(keyframes, easing, rig, issues);
     keyframes = resolved.keyframes;
@@ -1331,7 +1342,7 @@ export function compilePoseAnimation(input: unknown, model?: Rig): PoseCompileRe
   }
   if (rig) checkFirstKeys(keyframes, complete, rig, issues, solvedBy);
   if (rig && issues.count === 0) {
-    const split = splitTurns(keyframes, easing, rig, issues);
+    const split = splitTurns(keyframes, easing, rig, issues, keyframes.length - written);
     keyframes = split.keyframes;
     inBetweenCount += split.added;
     // Every turn left over the limit snaps; this only guards the split.

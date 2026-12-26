@@ -3,7 +3,7 @@
  * Builds Tessel's Studio runtime: one Luau chunk that holds every compiled
  * module of studio-plugin (out/modules, include and node_modules/@rbxts) and,
  * when it runs, keeps the runtime in the DataModel's `_G` as
- * `_G.__TesselRuntime = { version, dispatch }`.
+ * `_G.__TesselRuntime = { version, dispatch, stop, has, provide }`.
  *
  * The bridge sends this chunk to Studio's built-in MCP `execute_luau` once per
  * DataModel, and every request after that is a short call of `dispatch`. No
@@ -172,10 +172,18 @@ local settings = {
 	SetSetting = function(_, key, value) settingsStore[key] = value end,
 }
 local Runtime = vrequire(byPath["modules/Runtime"])
-Runtime.boot(settings)
+-- An older version of Tessel's runtime stays in an open Studio until this one replaces it: it stops listening, and
+-- hands its log over. A version from before this had no stop.
+local previous, kept = _G.__TesselRuntime, nil
+if type(previous) == "table" and previous.stop then
+	local stopped, log = pcall(previous.stop)
+	if stopped then kept = log else warn("Tessel runtime: version " .. tostring(previous.version) .. " did not stop: " .. tostring(log)) end
+end
+Runtime.boot(settings, kept)
 _G.__TesselRuntime = {
 	version = __version,
 	dispatch = Runtime.dispatch,
+	stop = Runtime.stop,
 	has = function(path) return __src[path] ~= nil end,
 	provide = function(path, factory) __src[path] = factory end,
 }

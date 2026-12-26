@@ -23,7 +23,9 @@ import type { RuntimeChunk, RuntimeLazyModule } from './runtime-chunk.js';
  * - A Play test opens and closes DataModels between polls. After a request
  *   that starts or ends one, the poll runs at once and then quickly until the
  *   DataModels have changed, so the new peers register in a fraction of a
- *   second, not at the next 1.5 s poll.
+ *   second, not at the next 1.5 s poll. The poll is as quick while a launch
+ *   waits for its Studio, and a read that Studio left unanswered as it loaded
+ *   is then asked again beside the first.
  * - The Studios are read side by side, and a poll waits for none that does not
  *   answer (a test window that is closing, a Studio busy with heavy code).
  *
@@ -53,6 +55,8 @@ export interface NativeTransportOptions {
   /** Whether this edition may run an endpoint; the inspector edition runs only its read-only list. */
   allowEndpoint?: (endpoint: string) => boolean;
   pollMs?: number;
+  /** Whether a launch waits for its Studio's first session: the poll is quick while it says so. */
+  expecting?: () => boolean;
   log?: (line: string) => void;
 }
 
@@ -75,6 +79,8 @@ const IDENTITY_REFRESH_MS = 15_000;
 const QUICK_TIMEOUT_MS = 10_000;
 /** The same for a Studio with no session yet: a read that reaches a window as it loads can stay unanswered for good. */
 const LOADING_TIMEOUT_MS = 5_000;
+/** How long a launch waits for such a read before it sends another one beside it. */
+const LOADING_RETRY_MS = 750;
 /** One of the two calls that close a headless place: its save, then its close. */
 const HEADLESS_CALL_TIMEOUT_MS = 45_000;
 /** The statuses of Studio's `save_place` after which closing the place loses nothing. */
@@ -86,11 +92,24 @@ const CALL_TIMEOUT_MS = 300_000;
 const TARGET_UNREACHABLE = /Target is not reachable/;
 const EDIT_FROZEN_HINT = 'Studio stopped answering in Edit, most often because the code was too heavy and froze it. The code may have run: read the target back before you run it again, and split a long scan or loop with task.wait() or a narrower root.';
 /**
- * A change at Edit during a Play test, in a Studio that still reaches Edit then. Studio opens no undo step while a
- * test runs (TryBeginRecording gives nil, measured on 0.752), and the running test keeps the place it started from.
+ * A change at Edit during a Play test, in a Studio that still reaches Edit then: the running test keeps the place it
+ * started from.
  */
-export const EDIT_CHANGE_DURING_PLAY = 'A Play test runs, so Tessel changes nothing in the Edit DataModel: the running test would not see the change, and Studio would keep no undo step for it. Stop the playtest first, then call again; to change the live game meanwhile, use eval_server_runtime or eval_client_runtime.';
+export const EDIT_CHANGE_DURING_PLAY = 'A Play test runs, so Tessel changes nothing in the Edit DataModel: the running test would not see the change. Stop the playtest first, then call again; to change the live game meanwhile, use eval_server_runtime or eval_client_runtime.';
 const RAN_IN_EDIT_DURING_PLAY = 'Code executed in the Edit DataModel while a playtest runs: the running test does not see what it changed.';
+/**
+ * What still runs at Edit during a Play test: the inspector's list, which is every endpoint a read tool sends and
+ * Luau, and what the `animation` tool reads there. Its verify runs in the playtest and reads the model's rig at Edit.
+ */
+const EDIT_READS_DURING_PLAY: ReadonlySet<string> = new Set([
+  ...INSPECTOR_ENDPOINTS,
+  '/api/animation-read-rig',
+  '/api/animation-read-meshes',
+  '/api/animation-read-pieces',
+  '/api/animation-rig-meshes',
+  '/api/animation-publish-info',
+  '/api/animation-read-back',
+]);
 /** The Edit capture during a Play test: CaptureService takes what Studio shows, which is the test. */
 export const EDIT_NOT_SHOWN = 'Studio shows the playtest, not the Edit view, while a Play test runs, so Edit cannot be captured. Capture the client, or stop the playtest first.';
 export const EDIT_UNREACHABLE = "Studio's built-in MCP cannot reach the Edit DataModel while a Play test runs. Stop the playtest first, then call again; to read or change the live game meanwhile, use eval_server_runtime or eval_client_runtime.";
@@ -327,8 +346,11 @@ export class NativeStudioTransport {
   private readonly readFailures = new Map<string, number>();
   /** The headless Studios whose place is closing for a request: a poll keeps their sessions until that request is answered. */
   private readonly closing = new Set<string>();
-  /** The reads that wait for Studio, by the same key: a later poll sends none of them again. */
-  private readonly reading = new Set<string>();
+  /** When each read that waits for Studio was sent, by the same key: a later poll sends none of them again, but for a launch (`read`). */
+  private readonly reading = new Map<string, number>();
+  /** The number of the last read sent, and of the newest one answered by key: an older answer that comes after it is old news. */
+  private reads = 0;
+  private readonly answered = new Map<string, number>();
   private readonly unsubscribe: () => void;
 
   constructor(private readonly options: NativeTransportOptions) {
@@ -355,9 +377,13 @@ export class NativeStudioTransport {
       void this.poll();
       return;
     }
-    const fast = Date.now() < this.fastUntil;
+    const fast = Date.now() < this.fastUntil || this.launching;
     this.timer = setTimeout(() => void this.poll(), fast ? Math.min(FAST_POLL_MS, this.options.pollMs ?? DEFAULT_POLL_MS) : this.options.pollMs ?? DEFAULT_POLL_MS);
     this.timer.unref();
+  }
+
+  private get launching(): boolean {
+    return this.options.expecting?.() === true;
   }
 
   /** The DataModels of every Studio, as one text to compare. */
@@ -412,7 +438,9 @@ export class NativeStudioTransport {
         if (!open.has(session.studioId)) this.drop(session);
       }
       for (const id of [...this.studios.keys()]) if (!open.has(id)) this.studios.delete(id);
-      for (const key of [...this.readFailures.keys()]) if (!open.has(key.slice(0, key.lastIndexOf('/')))) this.readFailures.delete(key);
+      for (const reads of [this.readFailures, this.answered]) {
+        for (const key of [...reads.keys()]) if (!open.has(key.slice(0, key.lastIndexOf('/')))) reads.delete(key);
+      }
       this.open = open;
       await this.withinPollWait(studios.map((studio) => this.refreshStudio(client, studio)));
       this.problem(undefined);
@@ -467,16 +495,22 @@ export class NativeStudioTransport {
 
   /**
    * One short read of a Studio, with a call that failed as an answer that failed: what it means is that Studio's
-   * alone. Undefined while the same read of an earlier poll still waits, and once the Studio is gone.
+   * alone. Undefined while the same read of an earlier poll still waits, and once the Studio is gone. While a launch
+   * waits, a Studio with no session yet is asked again beside a read it holds: one that reached it as it loaded may
+   * never be answered.
    */
   private async read(client: BuiltinClient, key: string, studioId: string, tool: string, args: Record<string, unknown>): Promise<BuiltinToolResult | undefined> {
-    if (this.reading.has(key)) return undefined;
-    this.reading.add(key);
     const registered = [...this.sessions.values()].some((session) => session.studioId === studioId);
+    const sentAt = this.reading.get(key);
+    if (sentAt !== undefined && (registered || !this.launching || Date.now() - sentAt < LOADING_RETRY_MS)) return undefined;
+    this.reading.set(key, Date.now());
+    const id = ++this.reads;
     const answer = await client.callTool(tool, { studio_id: studioId, ...args }, { timeoutMs: registered ? QUICK_TIMEOUT_MS : LOADING_TIMEOUT_MS })
       .catch((error: unknown) => ({ text: errorText(error), isError: true }))
       .finally(() => this.reading.delete(key));
-    return this.closed || !this.open.has(studioId) ? undefined : answer;
+    if (this.closed || !this.open.has(studioId) || (this.answered.get(key) ?? 0) > id) return undefined;
+    this.answered.set(key, id);
+    return answer;
   }
 
   private async refreshStudio(client: BuiltinClient, studio: BuiltinStudio): Promise<void> {
@@ -539,10 +573,9 @@ export class NativeStudioTransport {
   private async refreshDataModel(client: BuiltinClient, studioId: string, type: DataModelType, server?: Promise<void>): Promise<void> {
     const existing = this.sessionOf(studioId, type);
     const now = Date.now();
-    if (existing !== undefined && now - existing.identityAt < IDENTITY_REFRESH_MS) {
-      this.options.bridge.updateInstanceActivity(existing.sessionId);
-      return;
-    }
+    // The bridge can forget a Studio that stays open, as a close that did not end it does: the session it had is registered again.
+    const known = existing !== undefined && this.options.bridge.updateInstanceActivity(existing.sessionId);
+    if (known && now - existing.identityAt < IDENTITY_REFRESH_MS) return;
     const key = `${studioId}/${type}`;
     const answer = await this.read(client, key, studioId, 'execute_luau', { datamodel_type: type, code: identityLuau(type === 'Edit') });
     if (answer === undefined) return;
@@ -567,10 +600,9 @@ export class NativeStudioTransport {
       ?? (type === 'Client' ? this.testServerId(studioId) : undefined);
     if (instanceId === undefined) return;
 
-    if (existing !== undefined && existing.instanceId === instanceId) {
+    if (known && existing.instanceId === instanceId) {
       existing.identity = identity;
       existing.identityAt = now;
-      this.options.bridge.updateInstanceActivity(existing.sessionId);
       return;
     }
 
@@ -612,7 +644,7 @@ export class NativeStudioTransport {
     session.instanceId = result.instanceId;
     session.identity = identity;
     session.identityAt = now;
-    if (existing === undefined) {
+    if (!known) {
       this.sessions.set(sessionId, session);
       this.options.bridge.setDeliveryActive(sessionId, session.claimOwner, true);
       this.options.log?.(`[studio-peer] ${result.instanceId}/${result.assignedRole} registered (Studio ${studioId}, ${type} DataModel, built-in MCP)`);
@@ -720,8 +752,7 @@ export class NativeStudioTransport {
       if (studio !== undefined && studio.state.mode !== 'Edit') {
         if (endpoint === '/api/capture-screenshot') return { error: EDIT_NOT_SHOWN };
         if (endpoint === '/api/start-playtest' || endpoint === '/api/multiplayer-test-start') return { error: 'A test is already running' };
-        // The inspector's list is every endpoint that reads, and Luau.
-        if (!INSPECTOR_ENDPOINTS.has(endpoint)) return { error: EDIT_CHANGE_DURING_PLAY };
+        if (!EDIT_READS_DURING_PLAY.has(endpoint)) return { error: EDIT_CHANGE_DURING_PLAY };
         const answer = await this.dispatch(client, session.studioId, session.type, session, endpoint, data);
         return endpoint === '/api/execute-luau' && isRecord(answer) && answer.success === true ? { ...answer, message: RAN_IN_EDIT_DURING_PLAY } : answer;
       }

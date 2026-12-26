@@ -69,7 +69,10 @@ describe('rgbaToJpeg', () => {
     const copy = Buffer.from(first);
     rgbaToJpeg(frame(32, 32, 'noise'), 32, 32, 80);
     expect(first.equals(copy)).toBe(true);
-    expect(first.buffer.byteLength).toBeLessThan(first.length + 8192 + 1);
+    // A flat picture is a few KB, and the encoder's own buffer for it is 128 KB: Node keeps a small copy
+    // in its shared pool, whose size changes with the version (8 KB, then 64 KB from 24.22).
+    const flat = rgbaToJpeg(frame(512, 512, 'white'), 512, 512, 80);
+    expect(flat.buffer.byteLength).toBeLessThanOrEqual(Math.max(flat.length, Buffer.poolSize));
   });
 
   it('refuses a size that is not one and pixels that are too few', () => {

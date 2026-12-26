@@ -85,6 +85,16 @@ describe('projectFingerprint', () => {
     expect(await print(root)).not.toBe(third);
   });
 
+  test('is the same hash every time for a folder mapped twice, whole and by one of its files', async () => {
+    const root = project({
+      'default.project.json': '{"name":"Game","tree":{"$className":"DataModel","ReplicatedStorage":{"All":{"$path":"lib"},"One":{"$path":"lib/One.luau"},"Two":{"$path":"lib/Two.luau"}}}}',
+      'lib/One.luau': '', 'lib/One.meta.json': '{}', 'lib/Two.luau': '', 'lib/Deep/Three.luau': '',
+    });
+    const prints = await Promise.all(Array.from({ length: 20 }, () => print(root)));
+    expect(new Set(prints).size).toBe(1);
+    expect(prints[0]).toMatch(/^[0-9a-f]{40}$/);
+  });
+
   test('answers undefined where only Rojo can say what the tree is', async () => {
     expect(await print(project({ 'default.project.json': '{"name":"Game","syncRules":[{"pattern":"*.script","use":"serverScript"}],"tree":{"$path":"src"}}', 'src/A.luau': '' }))).toBeUndefined();
     expect(await print(project({ 'default.project.json': '{ // a comment\n"name":"Game","tree":{"$path":"src"}}', 'src/A.luau': '' }))).toBeUndefined();

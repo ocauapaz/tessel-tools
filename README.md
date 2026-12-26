@@ -33,6 +33,19 @@ npm run build:all
 (`studio-plugin/TesselRuntime.luau`). See
 [studio-plugin/INSTALLATION.md](studio-plugin/INSTALLATION.md) for the Studio side.
 
+The code tools are fast because of [tessel-search](tessel-search/README.md), a small
+Rust program that keeps your folder's files in memory. The release package holds it
+for Windows (x64). In a clone, or on another system, build it with
+[Rust](https://rustup.rs) and put it in the package:
+
+```bash
+cd tessel-search && cargo build --release && cd ..
+npm run stage:search
+```
+
+Without it every code tool still works and gives the same answers, with git: about
+0.1 to 0.5 s for each search, map and git call.
+
 ## Connect a client
 
 Replace the path with the absolute path of your clone.
@@ -76,43 +89,56 @@ are faster than p90. Your computer and your project change the numbers.
 
 ### Code tools
 
-Version 3.2.0. Each call stands beside the same work done by Claude Code's own tool.
-Claude Code 2.1.358 with default settings made both calls in turn, half a second
-apart, in five sessions, and the times are the ones it counts itself (`duration_ms`
-in its telemetry). 30 calls each, on a Ryzen 5 5600G with Windows 11 and Node.js 24,
-with other programs open (CPU at 9 to 89%). Claude Code has no tool like `code_map`.
+Each call stands beside the same work done by Claude Code's own tool. Claude Code
+2.1.358 with default settings made both calls in turn, half a second apart, in five
+sessions, and the times are the ones it counts itself (`duration_ms` in its telemetry).
+30 calls each, on a Ryzen 5 5600G with Windows 11 and Node.js 24, with other programs
+open (CPU at 38 to 89%). Claude Code has no tool like `code_map`.
 
-In this repository (282 files):
+"With no search program" is the p50 on a system the package carries no search program for.
 
-| Call | Tessel Tools p50 | p90 | Claude Code tool | p50 | p90 |
-|---|---|---|---|---|---|
-| `read_file`: 40 lines | 3 ms | 5 ms | Read | 17 ms | 33 ms |
-| `read_file`: 1,000 lines | 3 ms | 5 ms | Read | 17 ms | 34 ms |
-| `write_file`: 200 lines | 8 ms | 17 ms | Write | 33 ms | 80 ms |
-| `edit_file`: one replacement | 9 ms | 18 ms | Edit | 32 ms | 60 ms |
-| `search_code`: one folder | 97 ms | 185 ms | Grep | 50 ms | 77 ms |
-| `search_code`: the whole repository | 114 ms | 202 ms | Grep | 49 ms | 96 ms |
-| `code_map`: find a name | 65 ms | 119 ms | none | | |
-| `code_map`: outline a file | 72 ms | 122 ms | none | | |
-| `git`: `status` | 74 ms | 131 ms | Bash | 219 ms | 569 ms |
-| `git`: `log` | 64 ms | 116 ms | Bash | 202 ms | 470 ms |
-| `shell`: `echo ok` | 2 ms | 4 ms | Bash | 110 ms | 162 ms |
-| `shell`: `Get-ChildItem -Name` | 38 ms | 71 ms | Bash, `ls` | 177 ms | 339 ms |
-| `shell`: `git log -1` | 65 ms | 143 ms | Bash | 206 ms | 450 ms |
-| `shell`: `git status; git log; git diff` | 119 ms | 249 ms | Bash | 409 ms | 953 ms |
-| `shell`: `node -e "1"` | 84 ms | 151 ms | Bash | 228 ms | 437 ms |
+In this repository (about 300 files):
+
+| Call | Tessel Tools p50 | p90 | With no search program | Claude Code tool | p50 | p90 |
+|---|---|---|---|---|---|---|
+| `read_file`: 40 lines | 3 ms | 4 ms | 3 ms | Read | 19 ms | 23 ms |
+| `read_file`: 1,000 lines | 4 ms | 6 ms | 3 ms | Read | 19 ms | 40 ms |
+| `write_file`: 200 lines | 9 ms | 15 ms | 8 ms | Write | 38 ms | 86 ms |
+| `edit_file`: one replacement | 10 ms | 44 ms | 9 ms | Edit | 39 ms | 57 ms |
+| `search_code`: one folder | 4 ms | 7 ms | 104 ms | Grep | 53 ms | 133 ms |
+| `search_code`: the whole repository | 5 ms | 13 ms | 126 ms | Grep | 54 ms | 186 ms |
+| `code_map`: find a name | 3 ms | 8 ms | 75 ms | none | | |
+| `code_map`: find a name, half a second after an edit | 3 ms | 5 ms | 74 ms | none | | |
+| `code_map`: outline a file | 6 ms | 11 ms | 74 ms | none | | |
+| `git`: `status` | 3 ms | 6 ms | 83 ms | Bash | 252 ms | 336 ms |
+| `git`: `status`, half a second after an edit | 3 ms | 6 ms | 83 ms | Bash | 253 ms | 866 ms |
+| `git`: `log` | 3 ms | 6 ms | 70 ms | Bash | 221 ms | 441 ms |
+| `shell`: `echo ok` | 2 ms | 3 ms | 3 ms | Bash | 122 ms | 312 ms |
+| `shell`: `Get-ChildItem -Name` | 38 ms | 88 ms | 41 ms | Bash, `ls` | 185 ms | 378 ms |
+| `shell`: `git log -1` | 76 ms | 206 ms | 75 ms | Bash | 246 ms | 995 ms |
+| `shell`: `git status; git log; git diff` | 100 ms | 166 ms | 151 ms | Bash | 514 ms | 1.7 s |
+| `shell`: `node -e "1"` | 91 ms | 152 ms | 89 ms | Bash | 259 ms | 397 ms |
 
 In a repository of 15,000 files:
 
-| Call | Tessel Tools p50 | p90 | Claude Code tool | p50 | p90 |
-|---|---|---|---|---|---|
-| `search_code`: one folder | 180 ms | 394 ms | Grep | 70 ms | 141 ms |
-| `search_code`: the whole repository | 3.8 s | 7.9 s | Grep | 830 ms | 1.3 s |
-| `code_map`: find a name | 351 ms | 798 ms | none | | |
-| `git`: `status` | 151 ms | 322 ms | Bash | 310 ms | 661 ms |
+| Call | Tessel Tools p50 | p90 | With no search program | Claude Code tool | p50 | p90 |
+|---|---|---|---|---|---|---|
+| `search_code`: one folder | 4 ms | 34 ms | 468 ms | Grep | 139 ms | 258 ms |
+| `search_code`: the whole repository | 11 ms | 40 ms | 3.9 s | Grep | 830 ms | 1.3 s |
+| `code_map`: find a name | 6 ms | 32 ms | 783 ms | none | | |
+| `code_map`: find a name, half a second after an edit | 7 ms | 9 ms | 722 ms | none | | |
+| `code_map`: outline a file | 33 ms | 89 ms | 739 ms | none | | |
+| `git`: `status` | 4 ms | 19 ms | 221 ms | Bash | 405 ms | 1.4 s |
+| `git`: `status`, half a second after an edit | 3 ms | 330 ms | 204 ms | Bash | 385 ms | 1.9 s |
+| `git`: `log` | 3 ms | 24 ms | 86 ms | Bash | 303 ms | 1.4 s |
 
-- Claude Code's Grep is faster than `search_code`, which asks git grep. Give `search_code`
-  a `path` in a large repository: it is many times faster.
+- An answer of git is kept while nothing in the folder changes. After a change git is asked
+  again in the background, but only the last three questions. Any other one, such as the
+  `git log -1` above, waits for git, and so does a call sent right with the edit.
+- The first code tool call of a session starts the search program, which reads the folder
+  once (about a second for 15,000 files). Until then git answers.
+- The search program stays in the background for all your sessions and ends after 30
+  minutes with no client. It holds up to 256 MB of your files' text in memory.
 - The server takes 1 to 2 seconds to start, once per session.
 - On Windows a few PowerShells wait ready for `shell`. Many PowerShell commands with
   no pause between them use those up, and the next one waits for a new PowerShell

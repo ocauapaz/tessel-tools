@@ -16,14 +16,22 @@ import path from "node:path";
  * They apply to every project.
  *
  * The check reads each part of a command line (split on `;`, `&&`, `||`, `|`
- * and new lines outside quotes) for a `git` call, skips git's own options,
- * and judges the subcommand's arguments. It is a guard against the model's
- * mistakes, not a sandbox: a command built to hide a git call is not caught.
+ * and new lines outside quotes, and what a `{ }` block or a `( )` group holds)
+ * and what a part hands to another shell. In each it looks for a `git` call,
+ * skips git's own options, and judges the subcommand's arguments. It is a guard
+ * against the model's mistakes, not a sandbox: a command built to hide a git
+ * call is not caught.
  */
 
-/** The parts of a command line, each as its words, quotes removed. */
+/**
+ * The parts of a command line, each as its words, quotes removed. What a block or a group holds is parts of its own,
+ * ahead of the part around it, which goes on after the close with `{}` or `()` in its place: the `-Recurse` of
+ * `Remove-Item (Join-Path $a b) -Recurse` belongs to the `Remove-Item`.
+ */
 export function commandParts(command: string): string[][] {
   const parts: string[][] = [];
+  const around: Array<{ words: string[]; word: string; close: string }> = [];
+  const lastBrace = command.lastIndexOf("}");
   let words: string[] = [];
   let word = "";
   let quoted = false;
@@ -37,6 +45,11 @@ export function commandParts(command: string): string[][] {
     endWord();
     if (words.length > 0) parts.push(words);
     words = [];
+  };
+  const endGroup = (): void => {
+    endPart();
+    const outer = around.pop();
+    if (outer !== undefined) ({ words, word } = outer);
   };
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index];
@@ -57,10 +70,30 @@ export function commandParts(command: string): string[][] {
       endPart();
     } else if (char === " " || char === "\t") {
       endWord();
+    } else if (char === "{" && /[$@]$/.test(word) && index < lastBrace) {
+      // `${HOME}` and `stash@{0}` are one word, whatever is in the braces.
+      const close = command.indexOf("}", index);
+      word += command.slice(index, close + 1);
+      index = close;
+    } else if (char === "(" && /^\(x86\)/i.test(command.slice(index, index + 5))) {
+      // The one group that is a name: %ProgramFiles(x86)%.
+      word += command.slice(index, index + 5);
+      index += 4;
+    } else if (char === "{" || char === "(") {
+      const close = char === "{" ? "}" : ")";
+      around.push({ words, word: word + char + close, close });
+      words = [];
+      word = "";
+      quoted = false;
+    } else if ((char === "}" || char === ")") && around.at(-1)?.close === char) {
+      endGroup();
+    } else if (char === "}" || char === ")") {
+      endPart();
     } else {
       word += char;
     }
   }
+  while (around.length > 0) endGroup();
   endPart();
   return parts;
 }
@@ -191,7 +224,7 @@ function recursiveTargets(words: readonly string[], shell: ShellKind): string[] 
   const program = programOf(words[0]);
   const rest = words.slice(1);
   if (shell === "cmd") {
-    const flags = /^(?:\/[a-z](?::\S*)?)+$/i;
+    const flags = /^(?:\/[a-z])+(?::\S*)?$/i;
     const recursive = ["rd", "rmdir", "del", "erase"].includes(program) && rest.some((word) => flags.test(word) && /\/s/i.test(word));
     return recursive ? rest.filter((word) => !flags.test(word)) : [];
   }
@@ -202,9 +235,33 @@ function recursiveTargets(words: readonly string[], shell: ShellKind): string[] 
   return [...options.filter((word) => !word.startsWith("-")), ...(end === -1 ? [] : rest.slice(end + 1))];
 }
 
-/** What a part hands to another shell (`cmd /c ...`, `bash -c '...'`), or null. */
+/** A part without the program that only runs the rest of it: `sudo`, `rtk` and `rtk proxy`. */
+function withoutRunner(words: readonly string[]): readonly string[] {
+  const runner = words.length > 1 ? programOf(words[0]) : "";
+  if (runner !== "sudo" && runner !== "rtk") return words;
+  return withoutRunner(words.slice(runner === "rtk" && words[1] === "proxy" ? 2 : 1));
+}
+
+/** PowerShell's own options that take no value; any other, such as `-ExecutionPolicy`, takes the next word. */
+const POWERSHELL_SWITCHES = new Set(["-noprofile", "-nop", "-nologo", "-noninteractive", "-noni", "-noexit", "-noe", "-sta", "-mta", "-login", "-l"]);
+
+/** The words `powershell` runs as a command: after `-Command` in any of its short forms, or after its options. */
+function powershellCommand(words: readonly string[]): readonly string[] {
+  for (let index = 1; index < words.length; index += 1) {
+    const option = words[index].toLowerCase();
+    if (!option.startsWith("-")) return words.slice(index);
+    if (option.length > 1 && "-command".startsWith(option)) return words.slice(index + 1);
+    if (option.length > 1 && ("-file".startsWith(option) || "-encodedcommand".startsWith(option) || option === "-ec")) return [];
+    if (!POWERSHELL_SWITCHES.has(option)) index += 1;
+  }
+  return [];
+}
+
+/** What a part hands to another shell (`cmd /c ...`, `bash -c '...'`, `powershell -Command ...`), or null. */
 function handedOver(words: readonly string[]): { shell: ShellKind; parts: string[][] } | null {
   const program = programOf(words[0]);
+  // PowerShell joins the words after -Command and reads them as one command line.
+  if (program === "powershell" || program === "pwsh") return { shell: "powershell", parts: commandParts(powershellCommand(words).join(" ")) };
   const shell = program === "cmd" ? "cmd" : ["sh", "bash", "zsh", "dash"].includes(program) ? "sh" : null;
   if (shell === null) return null;
   const at = words.findIndex((word, index) => index > 0 && (shell === "cmd" ? /^\/[ck]$/i : /^-[a-z]*c$/).test(word));
@@ -221,8 +278,7 @@ function handedOver(words: readonly string[]): { shell: ShellKind; parts: string
 function criticalDelete(parts: readonly (readonly string[])[], shell: ShellKind, platform: NodeJS.Platform, host: CommandHost): string | null {
   let cwd = host.cwd;
   for (const part of parts) {
-    const words = part[0] === "sudo" ? part.slice(1) : part;
-    if (words.length === 0) continue;
+    const words = withoutRunner(part);
     const inner = handedOver(words);
     if (inner !== null) {
       const refused = criticalDelete(inner.parts, inner.shell, platform, { ...host, cwd });
@@ -240,6 +296,34 @@ function criticalDelete(parts: readonly (readonly string[])[], shell: ShellKind,
   return null;
 }
 
+/** Why a part's own git call is refused, or null. */
+function forbiddenGit(words: readonly string[]): string | null {
+  const call = gitCall(words);
+  if (call === null) return null;
+  // A commit message or a pathspec after `--` is not an option.
+  const end = call.args.indexOf("--");
+  const options = end === -1 ? call.args : call.args.slice(0, end);
+  for (const rule of RULES) {
+    if (rule.subcommand !== call.subcommand) continue;
+    if (rule.action !== undefined && options[0]?.toLowerCase() !== rule.action) continue;
+    const hit = options.find((arg, index) => rule.matches(arg) && !takesValue(call.subcommand, options[index - 1]));
+    if (hit !== undefined) return `\`git ${call.subcommand}${rule.action === undefined ? "" : ` ${rule.action}`} ${hit}\` is forbidden: ${rule.why}`;
+  }
+  return null;
+}
+
+/** Why one of the parts, or of what a part hands to another shell, is refused, or null. */
+function forbiddenPart(parts: readonly (readonly string[])[], shell: ShellKind, platform: NodeJS.Platform): string | null {
+  for (const part of parts) {
+    const words = withoutRunner(part);
+    const inner = handedOver(words);
+    const refused = inner !== null
+      ? forbiddenPart(inner.parts, inner.shell, platform)
+      : (platform === "win32" && shell === "powershell" ? recursiveRemove(words) : null) ?? forbiddenGit(words);
+    if (refused !== null) return refused;
+  }
+  return null;
+}
 
 /**
  * Why the shell refuses `command`, or null when no rule forbids it. The
@@ -247,26 +331,8 @@ function criticalDelete(parts: readonly (readonly string[])[], shell: ShellKind,
  */
 export function forbiddenCommand(command: string, platform: NodeJS.Platform = process.platform, host: CommandHost = commandHost()): string | null {
   const parts = commandParts(command);
-  const critical = criticalDelete(parts, platform === "win32" ? "powershell" : "sh", platform, host);
-  if (critical !== null) return critical;
-  for (const words of parts) {
-    if (platform === "win32") {
-      const removal = recursiveRemove(words);
-      if (removal !== null) return removal;
-    }
-    const call = gitCall(words);
-    if (call === null) continue;
-    // A commit message or a pathspec after `--` is not an option.
-    const end = call.args.indexOf("--");
-    const options = end === -1 ? call.args : call.args.slice(0, end);
-    for (const rule of RULES) {
-      if (rule.subcommand !== call.subcommand) continue;
-      if (rule.action !== undefined && options[0]?.toLowerCase() !== rule.action) continue;
-      const hit = options.find((arg, index) => rule.matches(arg) && !takesValue(call.subcommand, options[index - 1]));
-      if (hit !== undefined) return `\`git ${call.subcommand}${rule.action === undefined ? "" : ` ${rule.action}`} ${hit}\` is forbidden: ${rule.why}`;
-    }
-  }
-  return null;
+  const shell = platform === "win32" ? "powershell" : "sh";
+  return criticalDelete(parts, shell, platform, host) ?? forbiddenPart(parts, shell, platform);
 }
 
 /** The word after these options is their value (a message, a file), never an option of its own. */

@@ -1,6 +1,8 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { whereNamed } from "./own-files.js";
+
 /** What a git call answers: its exit code and both streams. */
 export type RepoExec = { code: number; stdout: string; stderr: string };
 
@@ -399,6 +401,52 @@ export function gitFiles(git: (args: readonly string[], signal?: AbortSignal) =>
   };
 }
 
+/** A path that changed. `made`: something was made, removed or renamed there; else a file's content changed, or a folder's time. */
+export type PathChange = Readonly<{ path: string; made: boolean }>;
+
+/** What git writes under `.git` that changes no list of files: the refs, and the notes about them. */
+const REFS_ONLY = /^\.git\/(?:(?:HEAD|ORIG_HEAD|FETCH_HEAD|COMMIT_EDITMSG|packed-refs)$|refs\/|logs\/|refs$|logs$)/;
+
+/**
+ * `files`, a git checkout's map, brought up to date with every path that changed since it was made: those files are
+ * read again and no other is looked at. Null where the changes can put a file on git's list or take one off it other
+ * than by its own removal (a new file, a moved folder, the index, an ignore file): the list must then be asked again.
+ */
+export function mapAfter(checkout: string, files: readonly MapFile[], changes: readonly PathChange[]): readonly MapFile[] | null {
+  const mapped = new Map(files.map((file) => [file.path, file]));
+  let changed = false;
+  for (const { path: file, made } of changes) {
+    if (/(?:^|\/)\.git(?:\/|$)/.test(file)) {
+      if (REFS_ONLY.test(file)) continue;
+      return null;
+    }
+    if (/(?:^|\/)\.gitignore$/.test(file)) return null;
+    const place = path.join(checkout, file);
+    const stat = statSync(place, { throwIfNoEntry: false });
+    if (stat === undefined) {
+      // A folder that held a mapped file: its files went with it, and are named nowhere.
+      if (!mapped.has(file) && files.some((other) => other.path.startsWith(`${file}/`))) return null;
+      changed = mapped.delete(file) || changed;
+    } else if (stat.isDirectory()) {
+      if (made) return null;
+    } else if (mappable(file)) {
+      if (!mapped.has(file) || !stat.isFile() || stat.size > MAX_MAPPED_BYTES) return null;
+      let text: string;
+      try {
+        text = readFileSync(place, "utf8");
+      } catch (error) {
+        // Deleted since the stat a moment ago: the next change says so.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      mapped.set(file, { path: file, ...ownOutline(outlineFor(file, text)) });
+      changed = true;
+    }
+  }
+  // A Map keeps the place of a key that is set again, so the files stay sorted.
+  return changed ? [...mapped.values()] : files;
+}
+
 /** What the disk says of one path: its size and time and whether it is a file, null when there is no such path, or why it could not be looked at. */
 type Looked = Readonly<{ size: number; mtimeMs: number; file: boolean }> | null | Error;
 
@@ -490,6 +538,13 @@ export function createCodeMap(checkout: string, list: FileLister, onRead?: (file
         if (walked === undefined) look(file);
         else if (!looked.has(file)) looked.set(file, { size: walked.size, mtimeMs: walked.mtimeMs, file: true });
       }, signal);
+      // git lists what a junction leads to as files of the checkout. The walk follows no link, so what it looked at is there.
+      const unwalked = paths.filter((file) => stats?.get(file) === undefined && looked.get(file) !== null);
+      const own = await whereNamed(checkout, unwalked);
+      signal?.throwIfAborted();
+      unwalked.forEach((file, index) => {
+        if (!own[index]) looked.set(file, null);
+      });
       const next = new Map<string, Known>();
       const stale: Array<{ file: string; stat: Readonly<{ size: number; mtimeMs: number }> }> = [];
       await inSlices(paths, (file) => {

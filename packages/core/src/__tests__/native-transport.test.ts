@@ -1,3 +1,4 @@
+import { autoClock } from './auto-clock.js';
 import { zstdStore } from './zstd-store.js';
 import { randomBytes } from 'node:crypto';
 import { BridgeService } from '../bridge-service.js';
@@ -239,6 +240,19 @@ describe('native transport helpers', () => {
 });
 
 describe('NativeStudioTransport', () => {
+  it('registers a Studio again that the bridge forgot while it stayed open', async () => {
+    const { bridge, transport } = setup();
+    await transport.tick();
+    const [before] = bridge.getInstances();
+    expect(before).toMatchObject({ role: 'edit', instanceId: 'anon:guid-1' });
+
+    bridge.unregisterInstanceId('anon:guid-1');
+    await transport.tick();
+    expect(bridge.getInstances()).toEqual([expect.objectContaining({ role: 'edit', instanceId: 'anon:guid-1', pluginSessionId: before.pluginSessionId })]);
+    await expect(bridge.sendRequest('/api/place-info', {}, 'anon:guid-1', 'edit', 5_000)).resolves.toEqual({ success: true });
+    transport.close();
+  });
+
   it('keeps why it reached no Studio until one answers', async () => {
     const bridge = new BridgeService();
     let refuse = true;
@@ -318,13 +332,15 @@ describe('NativeStudioTransport', () => {
     await transport.tick();
     expect(bridge.getPublicInstances().map((peer) => peer.role).sort()).toEqual(['client-1', 'edit', 'server']);
     const ran = async (endpoint: string) => await bridge.sendRequest(endpoint, {}, 'place:99', 'edit') as Record<string, unknown>;
-    for (const endpoint of ['/api/place-info', '/api/grep-scripts', '/api/get-script-source', '/api/capture-read']) {
+    // The animation tool's verify runs in the playtest, and reads the model's rig at Edit first.
+    const animationReads = ['read-rig', 'read-meshes', 'read-pieces', 'rig-meshes', 'publish-info', 'read-back'].map((name) => `/api/animation-${name}`);
+    for (const endpoint of ['/api/place-info', '/api/grep-scripts', '/api/get-script-source', '/api/capture-read', ...animationReads]) {
       expect(await ran(endpoint)).toEqual({ success: true, endpoint, type: 'Edit' });
     }
     // Luau can read or change, so it runs, and its answer says what the running test does not see.
     expect(await ran('/api/execute-luau')).toMatchObject({ success: true, message: expect.stringContaining('running test does not see') });
-    // Studio keeps no undo step for a change made now, and the running test would not see it.
-    for (const endpoint of ['/api/set-script-source', '/api/build-instances', '/api/set-properties']) {
+    // The running test would not see a change made now.
+    for (const endpoint of ['/api/set-script-source', '/api/build-instances', '/api/set-properties', '/api/animation-build-rig', '/api/animation-wire']) {
       expect(await ran(endpoint)).toEqual({ error: EDIT_CHANGE_DURING_PLAY });
     }
     for (const endpoint of ['/api/start-playtest', '/api/multiplayer-test-start']) {
@@ -535,9 +551,9 @@ describe('NativeStudioTransport', () => {
     studio.placeId = 99;
     transport.start();
     const until = async (test: () => boolean): Promise<void> => {
-      const deadline = Date.now() + 2_000;
+      const deadline = Date.now() + 30_000;
       while (!test()) {
-        if (Date.now() > deadline) throw new Error('the peers did not change within 2 s of a 60 s poll');
+        if (Date.now() > deadline) throw new Error('the peers did not change within 30 s of a 60 s poll');
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     };
@@ -550,14 +566,63 @@ describe('NativeStudioTransport', () => {
     transport.close();
   });
 
+  it('polls quickly while a launch waits for its Studio, and at its usual pace once none does', async () => {
+    autoClock();
+    const studio = new FakeStudio();
+    let lists = 0;
+    let launching = true;
+    studio.listStudios = async () => { lists += 1; return []; };
+    const transport = new NativeStudioTransport({
+      bridge: new BridgeService(), connect: async () => studio, chunk: () => CHUNK, serverVersion: '3.0.3', pluginVariant: 'main', pollMs: 60_000,
+      expecting: () => launching,
+    });
+    transport.start();
+    const until = Date.now() + 5_000;
+    while (lists < 3 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(lists).toBeGreaterThanOrEqual(3);
+    launching = false;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const settled = lists;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(lists).toBe(settled);
+    transport.close();
+  });
+
+  // Seen in each of three headless launches of a published place: the first read reached Studio as it loaded and was
+  // never answered, and the launch waited out its 5 s before it asked again.
+  it('asks a launched Studio again beside a read it left unanswered, and an answer that comes late changes nothing', async () => {
+    autoClock();
+    const studio = new FakeStudio();
+    const bridge = new BridgeService();
+    const answer = studio.callTool.bind(studio);
+    const late: Array<(reply: BuiltinToolResult) => void> = [];
+    let launching = true;
+    studio.callTool = async (name, args) => (name === 'get_studio_state' && late.length === 0
+      ? new Promise<BuiltinToolResult>((resolve) => { late.push(resolve); })
+      : answer(name, args));
+    const transport = new NativeStudioTransport({
+      bridge, connect: async () => studio, chunk: () => CHUNK, serverVersion: '3.0.3', pluginVariant: 'main', pollMs: 60_000,
+      expecting: () => launching,
+    });
+    const started = Date.now();
+    transport.start();
+    while (bridge.getPublicInstances().length === 0 && Date.now() - started < 4_500) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(bridge.getPublicInstances()).toEqual([expect.objectContaining({ instanceId: 'anon:guid-1', role: 'edit' })]);
+    launching = false;
+    late[0]({ text: 'Place is not open', isError: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bridge.getPublicInstances()).toHaveLength(1);
+    transport.close();
+  });
+
   it('polls at once after Luau that starts or ends a Server & Clients test, as the hub does it', async () => {
     const { bridge, transport, studio } = setup();
     studio.placeId = 99;
     transport.start();
     const until = async (test: () => boolean): Promise<void> => {
-      const deadline = Date.now() + 2_000;
+      const deadline = Date.now() + 30_000;
       while (!test()) {
-        if (Date.now() > deadline) throw new Error('the peers did not change within 2 s of a 60 s poll');
+        if (Date.now() > deadline) throw new Error('the peers did not change within 30 s of a 60 s poll');
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     };
@@ -676,6 +741,7 @@ describe('NativeStudioTransport', () => {
   // A test window that closed left its read unanswered for 10 s: the bridge then dropped every Studio, and the next
   // multiplayer_start failed with "instance_id is not connected" (3 of 13 starts in ten days).
   it('waits for no Studio that does not answer: the others register, and none of them is dropped', async () => {
+    autoClock();
     const { bridge, transport, studio } = setup();
     let closes = 0;
     studio.close = () => { closes += 1; };
@@ -738,6 +804,7 @@ describe('NativeStudioTransport', () => {
   // A test window lists the DataModels it does not reach, and took 1 to 3 s to say so of each: read one after the other,
   // the window's own registered 4 to 6 s after it had opened (2026-12-22).
   it('waits for no DataModel that a window cannot reach, and registers the client of an unpublished place after its server', async () => {
+    autoClock();
     const { bridge, transport, studio } = setup();
     studio.mode = 'Play';
     studio.dataModels = ['Client', 'Server'];

@@ -334,6 +334,7 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       serverVersion: serverConfig.version,
       pluginVariant: serverConfig.pluginVariant ?? 'main',
       allowEndpoint: endpointFilter(serverConfig.pluginVariant ?? 'main'),
+      expecting: () => tools.studioLaunching,
       log: (line) => console.error(line),
     })
     : undefined;
@@ -395,13 +396,13 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
   });
 
   // -- Shared-secret auth --
-  // Tool-invoking endpoints require the token; the passive status endpoints
-  // (/health, /status) stay open and cannot invoke tools. Studio is reached
-  // through its built-in MCP server, so no Studio-facing route exists.
+  // Every path requires the token but the passive status endpoints (/health,
+  // /status), which cannot invoke tools. Studio is reached through its built-in
+  // MCP server, so no Studio-facing route exists. The open paths are the ones
+  // listed, not the closed ones: Express also matches /MCP/execute_luau and
+  // /proxy/, which a list of closed paths let through with no token.
   const authToken = security?.authToken;
-  const authRequired = (path: string) =>
-    path === '/mcp' || path.startsWith('/mcp/') ||
-    path === '/proxy' || path === '/proxy-rojo' || path === '/instances' || path === '/unregister-instance-id';
+  const authRequired = (path: string) => !/^\/(?:health|status)\/?$/i.test(path);
   app.use((req, res, next) => {
     if (!authToken || !authRequired(req.path)) {
       next();
@@ -665,6 +666,8 @@ export async function listenWithRetry(
 function bindPort(app: express.Express, host: string, port: number): Promise<http.Server> {
   return new Promise((resolve, reject) => {
     const server = http.createServer(app);
+    // Node's 5 s runs out while a loaded PC holds this process up: a caller's next request then meets a closed connection.
+    server.keepAliveTimeout = 65_000;
     const onError = (err: NodeJS.ErrnoException) => {
       server.removeListener('error', onError);
       reject(err);

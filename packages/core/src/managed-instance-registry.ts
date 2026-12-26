@@ -59,7 +59,8 @@ export type ManagedProcessObservation =
   | { status: 'unknown'; observedAt: number; error: string };
 
 export interface RegistrySweepOptions {
-  currentBootId: string;
+  /** Without it, the open records stay as they are: only the malformed and the expired ones are pruned. */
+  currentBootId?: string;
   now?: number;
   observeProcess?: (record: ManagedInstanceRegistryRecord) => ManagedProcessObservation | Promise<ManagedProcessObservation>;
   cleanupRecord?: (record: ManagedInstanceRegistryRecord) => void | Promise<void>;
@@ -150,8 +151,9 @@ export class ManagedInstanceRegistry {
     this.dir = dir;
   }
 
-  async upsert(record: ManagedInstanceRegistryRecord): Promise<void> {
-    await this.withLock(() => this.writeRecordUnlocked(record));
+  /** Writes the record as `record` gives it once this call holds the lock, so a write that waited cannot put an older state over a newer one. */
+  async upsert(record: () => ManagedInstanceRegistryRecord): Promise<void> {
+    await this.withLock(() => this.writeRecordUnlocked(record()));
   }
 
   async attachInstanceId(recordId: string, instanceId: string): Promise<void> {
@@ -166,15 +168,21 @@ export class ManagedInstanceRegistry {
 
   async findOpenByInstanceId(instanceId: string, options: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord | undefined> {
     return this.withLock(async () => {
-      await this.sweepUnlocked(options);
-      return (await this.readOpenRecordsUnlocked()).find((record) => record.instanceId === instanceId);
+      return (await this.sweepUnlocked(options)).find((record) => record.instanceId === instanceId);
     });
   }
 
+  /**
+   * The record of the Studio an instance id names now. Ids are per place, and a closed record stays for a day, so
+   * several records can share one: the Studio that is open counts first, then the newest launch.
+   */
   async findAnyByInstanceId(instanceId: string): Promise<ManagedInstanceRegistryRecord | undefined> {
-    return this.withLock(async () =>
-      (await this.readRecordsUnlocked()).find((record) => record.instanceId === instanceId),
+    const named = await this.withLock(async () =>
+      (await this.readRecordsUnlocked()).filter((record) => record.instanceId === instanceId),
     );
+    const open = named.filter((record) => record.closedAt === undefined);
+    return (open.length > 0 ? open : named).reduce<ManagedInstanceRegistryRecord | undefined>(
+      (newest, record) => (newest === undefined || record.launchedAt > newest.launchedAt ? record : newest), undefined);
   }
 
   async findAnyByRecordId(recordId: string, options?: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord | undefined> {
@@ -185,10 +193,7 @@ export class ManagedInstanceRegistry {
   }
 
   async listOpen(options: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord[]> {
-    return this.withLock(async () => {
-      await this.sweepUnlocked(options);
-      return this.readOpenRecordsUnlocked();
-    });
+    return this.withLock(() => this.sweepUnlocked(options));
   }
 
   async listOpenUnchecked(): Promise<ManagedInstanceRegistryRecord[]> {
@@ -209,7 +214,7 @@ export class ManagedInstanceRegistry {
   }
 
   async sweep(options: RegistrySweepOptions): Promise<void> {
-    await this.withLock(() => this.sweepUnlocked(options));
+    await this.withLock(async () => { await this.sweepUnlocked(options); });
   }
 
   async logEvent(event: RegistryEvent, now = Date.now()): Promise<void> {
@@ -336,17 +341,22 @@ export class ManagedInstanceRegistry {
   }
 
   private async readRecordsUnlocked(): Promise<ManagedInstanceRegistryRecord[]> {
-    const records: ManagedInstanceRegistryRecord[] = [];
-    for (const file of await this.recordFilesUnlocked()) {
+    // Malformed records are removed by sweep; reads stay tolerant.
+    return (await this.readFilesUnlocked()).flatMap(({ parsed }) => (isRecord(parsed) ? [parsed] : []));
+  }
+
+  /**
+   * What each record file holds, `parsed` undefined where it could not be read as JSON. Read side by side: the virus
+   * scanner looks at each file as it opens, and 15 of them one after another took 0.1 s against 0.02 s (2026-12-24).
+   */
+  private async readFilesUnlocked(): Promise<Array<{ file: string; parsed: unknown }>> {
+    return Promise.all((await this.recordFilesUnlocked()).map(async (file) => {
       try {
-        const parsed = JSON.parse(await fs.readFile(file, 'utf8'));
-        if (!isRecord(parsed)) continue;
-        records.push(parsed);
+        return { file, parsed: JSON.parse(await fs.readFile(file, 'utf8')) as unknown };
       } catch {
-        // Malformed records are removed by sweep; reads stay tolerant.
+        return { file, parsed: undefined };
       }
-    }
-    return records;
+    }));
   }
 
   private async writeRecordUnlocked(record: ManagedInstanceRegistryRecord): Promise<void> {
@@ -402,15 +412,14 @@ export class ManagedInstanceRegistry {
     }
   }
 
-  private async sweepUnlocked(options: RegistrySweepOptions): Promise<void> {
+  /** Brings the record files up to date, and answers the records that are open after it. */
+  private async sweepUnlocked(options: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord[]> {
     const now = options.now ?? Date.now();
     await this.cleanupOldEventLogsUnlocked(now);
 
-    for (const file of await this.recordFilesUnlocked()) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(await fs.readFile(file, 'utf8'));
-      } catch {
+    const kept: ManagedInstanceRegistryRecord[] = [];
+    for (const { file, parsed } of await this.readFilesUnlocked()) {
+      if (parsed === undefined) {
         await fs.rm(file, { force: true });
         await this.appendEventUnlocked({
           event: 'registry_pruned_malformed_record',
@@ -455,10 +464,14 @@ export class ManagedInstanceRegistry {
             reason: 'terminal_retention_expired',
             action: 'deleted_record',
           }, now);
+        } else {
+          kept.push(parsed);
         }
         continue;
       }
 
+      kept.push(parsed);
+      if (options.currentBootId === undefined) continue;
       if (parsed.bootId !== options.currentBootId) {
         await this.cleanupRecord(options, parsed);
         parsed.state = parsed.state === 'failed' ? 'failed' : 'exited';
@@ -491,6 +504,8 @@ export class ManagedInstanceRegistry {
       }
 
       const previousObservationAt = parsed.lastProcessObservationAt;
+      // The same process list as before, which the file already tells: each write waits for the disk.
+      if (observation.status === 'running' && parsed.processObservationStatus === 'running' && previousObservationAt === observation.observedAt) continue;
       parsed.lastSuccessfulProcessObservationAt = observation.observedAt;
       parsed.lastProcessObservationAt = observation.observedAt;
       parsed.lastProcessObservationError = undefined;
@@ -539,5 +554,6 @@ export class ManagedInstanceRegistry {
         action: 'marked_exited_and_cleaned_baseplate',
       }, now);
     }
+    return kept.filter((record) => record.closedAt === undefined);
   }
 }

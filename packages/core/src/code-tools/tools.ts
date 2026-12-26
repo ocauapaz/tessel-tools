@@ -1,9 +1,12 @@
+import { isUtf8 } from 'node:buffer';
 import { promises as fs, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import type { ToolDefinition } from '../tools/definitions.js';
-import { createCodeMap, findSymbols, gitFiles, mapOverview, outlinePath, type CodeMap, type FileLister } from './code-map.js';
+import { createCodeMap, findSymbols, gitFiles, mapAfter, mapOverview, outlinePath, type CodeMap, type FileLister, type MapFile } from './code-map.js';
 import { commandHost, forbiddenCommand } from './command-rules.js';
+import { createGitAnswers, type ChangeCounts } from './git-answers.js';
+import { DISK_DIFF, diffWithoutLinked, placeInside, withoutLinked } from './own-files.js';
 import { createSearchClient, installedSearchProgram, tooWideToIndex, type SearchProgram } from './search-program.js';
 import { runShell, warmShell, shellResultText, SHELL_DEFAULT_TIMEOUT_SECONDS, SHELL_MAX_TIMEOUT_SECONDS, middleCut } from './shell.js';
 import { createWorkspace, PathRefused, writeWhole, type Workspace } from './workspace.js';
@@ -41,6 +44,12 @@ const LINE_MAX_CHARS = 2000;
 const SEARCH_MAX_LINES = 300;
 const TEXT_LIMIT = 60_000;
 const WALK_MAX_FILES = 50_000;
+/** The git reads a run asks first, asked in the background once the folder is indexed. */
+const GIT_STATUS = ['status', '-sb', '--untracked-files=all'];
+const GIT_LOG = ['log', '--oneline', '-n', '30', '--no-color'];
+/** After a change the code map is made again in the background, when it was asked for this lately. */
+const MAP_WANTED_MS = 10 * 60_000;
+const MAP_REFRESH_DELAY_MS = 120;
 const SKIPPED_FOLDERS = new Set(['.git', 'node_modules', 'dist', 'build', 'out', 'target', '.next', '.cache']);
 
 const text = (value: string): CodeToolResult => ({ content: [{ type: 'text', text: value }] });
@@ -279,17 +288,67 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
   const workspace: Workspace = createWorkspace(options.root ?? process.cwd());
   const shellOn = options.shell !== false;
   const list = definitions(shellOn);
-  let inRepo: Promise<boolean> | undefined;
-  const isRepo = (): Promise<boolean> => {
-    inRepo ??= workspace.git(['rev-parse', '--is-inside-work-tree']).then((result) => result.code === 0 && result.stdout.trim() === 'true', () => false);
-    return inRepo;
+  let top: Promise<string | null> | undefined;
+  /** The top folder of the checkout the root is in, which git's status and diff name their files from; null outside one. */
+  const checkoutTop = (): Promise<string | null> => {
+    top ??= workspace.git(['rev-parse', '--is-inside-work-tree', '--show-cdup']).then(({ code, stdout }) => {
+      const [inside, up = ''] = stdout.split(/\r?\n/);
+      return code === 0 && inside === 'true' ? path.join(workspace.root, up) : null;
+    }, () => null);
+    return top;
   };
+  const isRepo = async (): Promise<boolean> => (await checkoutTop()) !== null;
   const program = options.searchProgram === undefined ? installedSearchProgram() : options.searchProgram;
-  const fastSearch = program === null || tooWideToIndex(workspace.root) ? undefined : createSearchClient(program, workspace.root);
+  const searcher = program === null || tooWideToIndex(workspace.root) ? undefined : createSearchClient(program, workspace.root);
+  let counting: Promise<void> | undefined;
+  let counted = false;
+  /** The watcher's count of changes. The first one waits for the program to read the folder once: until it came, git answers by itself. */
+  const changes = async (_root: string, files?: boolean): Promise<ChangeCounts> => {
+    if (searcher === undefined) throw new Error('no search program');
+    if (counted) return searcher.changes(files);
+    counting ??= searcher.changes().then(() => {
+      counted = true;
+      answers.ahead(GIT_STATUS);
+      answers.ahead(GIT_LOG);
+      refresh();
+    }, () => { counting = undefined; });
+    throw new Error('the folder is not indexed yet');
+  };
+  const answers = createGitAnswers({ checkout: workspace.root, git: workspace.git, native: { changes } });
   let map: Promise<CodeMap> | undefined;
   const codeMap = (): Promise<CodeMap> => {
     map ??= isRepo().then((repo) => createCodeMap(workspace.root, repo ? gitFiles(workspace.git) : walkLister(workspace.root)));
     return map;
+  };
+  /** The files of the code map, kept as git's answers are; where the watcher names the changes since, only those files are read again. */
+  let keptMap: { count: number; files: readonly MapFile[] } | undefined;
+  let mapAsked = Number.NEGATIVE_INFINITY;
+  let mapTimer: NodeJS.Timeout | undefined;
+  const mapFiles = async (): Promise<readonly MapFile[]> => {
+    if (keptMap !== undefined && searcher !== undefined) {
+      const kept = keptMap;
+      // As with the count: a program that cannot say leaves the list to git.
+      const since = await searcher.changedSince(kept.count).catch(() => null);
+      const files = since === null || since.changed === null ? null : mapAfter(workspace.root, kept.files, since.changed);
+      if (since !== null && files !== null) {
+        // A change while the files were read is past the count: the next call reads it again.
+        if (keptMap === kept) keptMap = { count: since.count, files };
+        return files;
+      }
+    }
+    const before = await answers.count();
+    const files = await (await codeMap()).files();
+    if (before !== null && (await answers.count()) === before) keptMap = { count: before, files };
+    return files;
+  };
+  /** Asks again in the background for what was asked lately, when something changed since: the next ask then finds it kept. */
+  const refresh = (): void => {
+    answers.refresh();
+    if (Date.now() - mapAsked > MAP_WANTED_MS) return;
+    clearTimeout(mapTimer);
+    // A map that fails here fails again, and says why, in the call that needs it.
+    mapTimer = setTimeout(() => void mapFiles().catch(() => undefined), MAP_REFRESH_DELAY_MS);
+    mapTimer.unref();
   };
 
   async function readFile(args: Record<string, unknown>): Promise<CodeToolResult> {
@@ -312,8 +371,17 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
       return `${start + index}\t${shown}`;
     });
     const head = `${workspace.show(file)}: lines ${start}-${last} of ${lines.length}`;
-    return text(middleCut([head, ...body].join('\n'), TEXT_LIMIT * 4));
+    const other = isUtf8(bytes) ? [] : ['Not UTF-8 text: each \uFFFD below is another byte in the file.'];
+    return text(middleCut([head, ...other, ...body].join('\n'), TEXT_LIMIT * 4));
   }
+
+  /** The folder or file a search or a map is asked for, as the disk has it: what they find is named by its own path, not by a link's. */
+  const scopeOf = async (where: string): Promise<string> => {
+    const shown = workspace.show(await workspace.resolve(where));
+    const place = await placeInside(workspace.root, shown);
+    if (place === null) throw new PathRefused(`${where} leads outside the root folder through a link.`);
+    return place === '' ? '.' : place;
+  };
 
   async function searchCode(args: Record<string, unknown>): Promise<CodeToolResult> {
     const pattern = requiredString(args, 'pattern');
@@ -323,41 +391,46 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     if (!['lines', 'count', 'files'].includes(output)) return refused('output must be lines, count or files.');
     const none = `No match for ${pattern}${where ? ` in ${where}` : ''}.`;
     const pathspecs: string[] = [];
-    let scope: { path?: string; glob?: string } | undefined = {};
+    let scope: { path?: string; glob?: string } = {};
     if (where !== undefined && where.trim() !== '') {
       if (/[*?[]/.test(where)) {
         if (where.includes('..')) return refused(`${where} leaves the root folder.`);
         pathspecs.push(`:(glob)${where}`);
         // A glob with no slash names files of the root folder here, and files at any depth in the program.
-        scope = where.includes('/') ? { glob: where } : undefined;
+        scope = { glob: where.includes('/') ? where : `/${where}` };
       } else {
-        const shown = workspace.show(await workspace.resolve(where));
+        const shown = await scopeOf(where);
         pathspecs.push(`:(literal)${shown}`);
         scope = { path: shown };
       }
     }
     const repo = await isRepo();
     // Only in a checkout: outside one, git grep reads the files the ignore files name too.
-    if (repo && fastSearch !== undefined && scope !== undefined) {
-      const found = await fastSearch({ pattern, ...scope, output, ...(context ? { context } : {}), ignore_case: args.ignore_case === true });
+    if (repo && searcher !== undefined && (scope.glob?.startsWith('/') !== true || await searcher.rootGlobs())) {
+      const found = await searcher.search({ pattern, ...scope, output, ...(context ? { context } : {}), ignore_case: args.ignore_case === true });
       if (found.isError) return refused(`The search failed: ${found.text}`);
       return text(found.text === 'No match.' ? none : searchText(found.text));
     }
     const shape = output === 'count' ? ['-c'] : output === 'files' ? ['-l'] : ['-n', '--heading', '--break', ...(context ? [`-C${context}`] : [])];
     // --no-recurse-submodules: a submodule.recurse=true in the user's git config refuses --untracked.
-    const base = ['grep', ...(repo ? ['--untracked', '--no-recurse-submodules'] : ['--no-index']), '--no-color', '-I', ...(args.ignore_case === true ? ['-i'] : []), ...shape];
+    // quotePath: git writes a path with an accent as escaped bytes, which is the path of no file.
+    const base = ['-c', 'core.quotePath=false', 'grep', ...(repo ? ['--untracked', '--no-recurse-submodules'] : ['--no-index']), '--no-color', '-I', ...(args.ignore_case === true ? ['-i'] : []), ...shape];
     let result = await workspace.git([...base, '-P', '-e', pattern, '--', ...pathspecs]);
     if (result.code > 1 && /PCRE|perl/i.test(result.stderr)) result = await workspace.git([...base, '-E', '-e', pattern, '--', ...pathspecs]);
-    if (result.code === 1 && result.stderr.trim() === '') return text(none);
-    if (result.code !== 0) return refused(`git grep failed: ${result.stderr.trim()}`);
-    return text(searchText(result.stdout));
+    // The program follows no link; git walks through a junction.
+    const { found, note } = await withoutLinked(workspace.root, result, output as 'lines' | 'count' | 'files');
+    const noted = note === '' ? '' : `\n${note}`;
+    if (found.code === 1 && found.stderr.trim() === '') return text(`${none}${noted}`);
+    if (found.code !== 0) return refused(`git grep failed: ${found.stderr.trim()}`);
+    return text(`${searchText(found.stdout)}${noted}`);
   }
 
   async function mapCode(args: Record<string, unknown>): Promise<CodeToolResult> {
     const query = optionalString(args, 'query');
     const where = optionalString(args, 'path');
-    const files = await (await codeMap()).files();
-    const scope = where !== undefined && where.trim() !== '' ? workspace.show(await workspace.resolve(where)) : undefined;
+    mapAsked = Date.now();
+    const files = await mapFiles();
+    const scope = where !== undefined && where.trim() !== '' ? await scopeOf(where) : undefined;
     if (query !== undefined && query.trim() !== '') return text(forTheseTools(findSymbols(files, query, scope === '.' ? undefined : scope)));
     if (scope !== undefined && scope !== '.') return text(forTheseTools(outlinePath(files, scope)));
     return text(forTheseTools(mapOverview(files)));
@@ -378,12 +451,15 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     } else {
       replacements = [{ old_text: requiredString(args, 'old_text'), new_text: requiredString(args, 'new_text') }];
     }
-    const original = await fs.readFile(file, 'utf8').catch(() => undefined);
-    if (original === undefined) return refused(`${workspace.show(file)} does not exist: create it with write_file.`);
+    if (statSync(file, { throwIfNoEntry: false })?.isFile() !== true) return refused(`${workspace.show(file)} does not exist: create it with write_file.`);
+    const bytes = readFileSync(file);
+    // The whole file is written back: read as UTF-8, each byte that is not becomes a replacement character.
+    if (!isUtf8(bytes)) return refused(`${workspace.show(file)} is not UTF-8 text, and an edit would damage its other characters: nothing changed. Convert it to UTF-8 first.`);
+    const original = bytes.toString('utf8');
     const applied = applyReplacements(original, replacements);
     if ('error' in applied) return refused(`Nothing changed. ${applied.error}`);
     if (applied.text === original) return text(`${workspace.show(file)} already holds that text: nothing changed.`);
-    await writeWhole(file, applied.text);
+    writeWhole(file, applied.text);
     const count = replacements.length;
     return text(`Edited ${workspace.show(file)}${count === 1 ? '' : ` (${count} replacements)`}, from line ${applied.firstLine}.`);
   }
@@ -395,7 +471,9 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     const before = statSync(file, { throwIfNoEntry: false });
     if (before?.isDirectory()) return refused(`${workspace.show(file)} is a folder.`);
     const existed = before?.isFile() === true;
-    await writeWhole(file, content);
+    // What a read showed of such a file lost characters, so a whole file written from it would lose them too.
+    if (existed && !isUtf8(readFileSync(file))) return refused(`${workspace.show(file)} is not UTF-8 text, and this tool writes UTF-8: nothing changed. Convert it first, or delete it to put a new file in its place.`);
+    writeWhole(file, content);
     const lines = content === '' ? 0 : content.split(/\r?\n/).length;
     return text(`${existed ? 'Replaced' : 'Created'} ${workspace.show(file)} (${lines} lines).`);
   }
@@ -411,20 +489,25 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
       if (typeof entry !== 'string') return refused('paths must be strings.');
       paths.push(`:(literal)${workspace.show(await workspace.resolve(entry))}`);
     }
-    if (!(await isRepo())) return refused(`${workspace.root} is not in a git repository.`);
+    const checkout = await checkoutTop();
+    if (checkout === null) return refused(`${workspace.root} is not in a git repository.`);
     const tail = paths.length > 0 ? ['--', ...paths] : [];
     let call: string[];
     switch (action) {
-      case 'status': call = ['status', '-sb', '--untracked-files=all', ...tail]; break;
-      case 'diff': call = ['diff', '--no-color', ...(args.staged === true ? ['--staged'] : []), ...(ref ? [ref] : []), ...tail]; break;
-      case 'log': call = ['log', '--oneline', '-n', '30', '--no-color', ...(ref ? [ref] : []), ...tail]; break;
+      case 'status': call = [...GIT_STATUS, ...tail]; break;
+      case 'diff': call = [...DISK_DIFF, ...(args.staged === true ? ['--staged'] : []), ...(ref ? [ref] : []), ...tail]; break;
+      case 'log': call = [...GIT_LOG, ...(ref ? [ref] : []), ...tail]; break;
       case 'show': call = ['show', '--no-color', '--stat', '--patch', ref ?? 'HEAD', ...tail]; break;
       default: return refused('action must be status, diff, log or show.');
     }
-    const result = await workspace.git(call);
+    const result = await answers.run(call);
     if (result.code !== 0) return refused(`git ${action} failed: ${result.stderr.trim()}`);
-    const output = result.stdout.trimEnd();
-    return text(output === '' ? (action === 'diff' ? 'No changes.' : 'Nothing to show.') : middleCut(output, TEXT_LIMIT));
+    // A diff of the index or of two commits reads no file of the disk.
+    const ofDisk = action === 'diff' && args.staged !== true && ref?.includes('..') !== true;
+    const { found, note } = ofDisk ? await diffWithoutLinked(checkout, result) : { found: result, note: '' };
+    const output = found.stdout.trimEnd();
+    const answer = output === '' ? (action === 'diff' ? 'No changes.' : 'Nothing to show.') : middleCut(output, TEXT_LIMIT);
+    return text(note === '' ? answer : `${answer}\n${note}`);
   }
 
   async function shell(args: Record<string, unknown>): Promise<CodeToolResult> {
@@ -436,7 +519,7 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
     if (forbidden !== null) return refused(forbidden);
     if (statSync(cwd, { throwIfNoEntry: false })?.isDirectory() !== true) return refused(`${cwd} is not a folder.`);
     const timeout = optionalInteger(args, 'timeout_seconds', 1, SHELL_MAX_TIMEOUT_SECONDS) ?? SHELL_DEFAULT_TIMEOUT_SECONDS;
-    const result = await runShell(command, cwd, timeout);
+    const result = await runShell(command, cwd, timeout, cwd === workspace.root ? answers : undefined);
     const answer = shellResultText(result);
     return result.code === 0 && !result.timedOut ? text(answer) : refused(answer);
   }
@@ -463,8 +546,10 @@ export function createCodeTools(options: CodeToolsOptions = {}): CodeTools {
         if (error instanceof PathRefused) return refused(error.message);
         return refused(`${name} failed: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
-        // At any code tool, not at the server's start: a server used only for Studio starts no PowerShell.
+        // At any code tool, not at the server's start: a server used only for Studio starts no PowerShell and indexes no folder.
         if (shellOn) warmShell();
+        if (counted) refresh();
+        else void answers.count();
       }
     },
   };

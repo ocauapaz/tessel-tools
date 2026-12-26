@@ -70,6 +70,17 @@ describe('HTTP security', () => {
       expect(tool.status).toBe(401);
     });
 
+    // Express matches a route whatever the case of its path and with a slash after it, so the check has to as well.
+    it.each([
+      ['get', '/Instances'], ['get', '/instances/'], ['get', '/proxy-rojo/'],
+      ['post', '/MCP/execute_luau'], ['post', '/mcp/execute_luau/'], ['post', '/MCP'], ['post', '/Proxy'], ['post', '/proxy/'],
+      ['post', '/Unregister-Instance-Id'], ['get', '/no-such-route'],
+    ] as const)('rejects %s %s without a token', async (method, path) => {
+      const res = await request(authedApp())[method](path);
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe('unauthorized');
+    });
+
     it('rejects a wrong token', async () => {
       const app = authedApp();
       const res = await request(app).get('/instances').set('X-MCP-Auth', 'wrong');

@@ -101,6 +101,22 @@ export function validateSourcemap(value: unknown): SourcemapNode {
   return check(value, 'root');
 }
 
+const SCRIPT_CLASSES: ReadonlySet<string> = new Set(['Script', 'LocalScript', 'ModuleScript']);
+
+/**
+ * What `rojo sourcemap` prints without `--include-non-scripts`, from the map
+ * with every instance: Rojo leaves out what is no script and holds none.
+ */
+export function scriptsOnly(tree: SourcemapNode): SourcemapNode {
+  const visit = (node: SourcemapNode): SourcemapNode | undefined => {
+    const { children, ...rest } = node;
+    const kept = (children ?? []).map(visit).filter((child) => child !== undefined);
+    if (kept.length > 0) return { ...rest, children: kept };
+    return SCRIPT_CLASSES.has(node.className) ? rest : undefined;
+  };
+  return visit(tree) ?? { name: tree.name, className: tree.className };
+}
+
 /**
  * Rojo's own map from instances to files. Paths in it are relative to the
  * project folder; `--absolute` is avoided because Rojo printed Windows

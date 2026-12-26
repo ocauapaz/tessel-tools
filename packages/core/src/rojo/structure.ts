@@ -425,6 +425,9 @@ async function planLive(context: StructureContext, live: PlannedLive): Promise<P
     if (!(error instanceof RojoError) || structural) throw error;
     return { kind: 'studio', note: `${error.message}, so changes to ${live.path} are not saved to the Rojo project` };
   }
+  // Not in the project, and neither renamed, moved nor removed: every answer of the map below leaves the edit in
+  // Studio with no note, so Rojo is not asked.
+  if (!structural && located.kind === 'absent') return { kind: 'studio' };
   const own = await owned(context, live, located, segments);
   if (own.kind === 'refuse') return structural ? { kind: 'refuse', error: own.error, ...(own.code ? { code: own.code } : {}), ...(own.file ? { file: own.file } : {}) } : { kind: 'studio' };
   if (own.kind === 'not-owned') {

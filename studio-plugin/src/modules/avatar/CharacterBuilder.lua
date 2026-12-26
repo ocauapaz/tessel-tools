@@ -1465,7 +1465,7 @@ local function createCharacterFromDescription(description, rigType)
 	return nil
 end
 
-local function createBaseCharacter(parent, anchored, rigTypeText, description, name)
+local function createBaseCharacter(parent, anchored, rigTypeText, description, name, onCreated)
 	local rigType = rigTypeText == "R6" and Enum.HumanoidRigType.R6 or Enum.HumanoidRigType.R15
 	local character = nil
 	local descriptionApplied = false
@@ -1485,6 +1485,7 @@ local function createBaseCharacter(parent, anchored, rigTypeText, description, n
 
 	local trimmed = type(name) == "string" and name:match("^%s*(.-)%s*$") or ""
 	character.Name = trimmed ~= "" and trimmed or "Character"
+	onCreated(character)
 	character.Parent = parent
 	setCharacterPrimaryPart(character)
 
@@ -1498,7 +1499,7 @@ local function createBaseCharacter(parent, anchored, rigTypeText, description, n
 	return character, {}, descriptionApplied
 end
 
--- options: { parent, anchored, rigType, ids, bodyColor, bodyGradient, transparentHead, name }
+-- options: { parent, anchored, rigType, ids, bodyColor, bodyGradient, transparentHead, name, onCreated }
 local function buildCharacter(options)
 	local parent = options.parent
 	local anchored = options.anchored ~= false
@@ -1509,7 +1510,7 @@ local function buildCharacter(options)
 	local selectedBodyColor = BodyColor.copy(options.bodyColor)
 	local selectedGradient = Gradient.copy(options.bodyGradient)
 	local description, _, expandedIds = createDescriptionFromIds(idList, rigTypeText)
-	local character, errors = createBaseCharacter(parent, anchored, rigTypeText, description, options.name)
+	local character, errors = createBaseCharacter(parent, anchored, rigTypeText, description, options.name, options.onCreated)
 	local failed = {}
 
 	if not character then
@@ -1676,8 +1677,7 @@ local function scaleValue(humanoid, name)
 	return 0
 end
 
--- options: { parent, rig, ids, bodyColor, gradient, head, name }
-function CharacterBuilder.build(options)
+local function buildAndDescribe(options, onCreated)
 	local rigTypeText = options.rig == "R6" and "R6" or "R15"
 	local character, errors, failed, expandedIds = buildCharacter({
 		parent = options.parent,
@@ -1687,7 +1687,8 @@ function CharacterBuilder.build(options)
 		bodyColor = options.bodyColor,
 		bodyGradient = options.gradient,
 		transparentHead = options.head == "transparent",
-		name = options.name
+		name = options.name,
+		onCreated = onCreated
 	})
 
 	if not character then
@@ -1741,6 +1742,26 @@ function CharacterBuilder.build(options)
 	character:SetAttribute("AvatarRecipe", recipe)
 
 	return { model = character, items = items, warnings = warnings, errors = errors, recipe = recipe }
+end
+
+-- options: { parent, rig, ids, bodyColor, gradient, head, name }
+function CharacterBuilder.build(options)
+	-- The character stands in the place before its items load. The undo step is
+	-- Studio's own and cannot be cancelled, so a build that fails takes it out.
+	local character = nil
+	local built, result = pcall(buildAndDescribe, options, function(created)
+		character = created
+	end)
+
+	if not built then
+		if character then
+			character:Destroy()
+		end
+
+		error(result, 0)
+	end
+
+	return result
 end
 
 return CharacterBuilder

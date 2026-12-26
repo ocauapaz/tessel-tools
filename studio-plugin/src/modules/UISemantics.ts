@@ -378,7 +378,8 @@ function sortChildren(children: Instance[]): void {
 	children.sort((a, b) => {
 		if (a.Name !== b.Name) return a.Name < b.Name;
 		if (a.ClassName !== b.ClassName) return a.ClassName < b.ClassName;
-		return getInstancePath(a) < getInstancePath(b);
+		// Siblings of one name have one path.
+		return false;
 	});
 }
 

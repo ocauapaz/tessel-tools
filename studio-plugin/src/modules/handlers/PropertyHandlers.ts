@@ -22,9 +22,15 @@ function readProperty(instance: Record<string, unknown>, property: string): unkn
 	return value;
 }
 
-function resolvePropertyValue(instance: Instance, property: string, value: unknown): unknown {
-	if ((property === "Parent" || property === "PrimaryPart") && typeIs(value, "string")) {
-		const referenced = resolveInstance(value as string, undefined);
+/** Whether a text for this property is the path of an instance: a weld's Part0 or an Adornee reads as nil or an instance, never as text. */
+function namesInstance(property: string, previous: unknown, value: string): boolean {
+	if (property === "Parent" || property === "PrimaryPart") return true;
+	return (previous === undefined || typeIs(previous, "Instance")) && value.sub(1, 5) === "game.";
+}
+
+function resolvePropertyValue(instance: Instance, property: string, previous: unknown, value: unknown): unknown {
+	if (typeIs(value, "string") && namesInstance(property, previous, value)) {
+		const referenced = resolveInstance(value, undefined);
 		if (!referenced) error(`${property} reference not found: ${value}`);
 		return referenced;
 	}
@@ -79,6 +85,15 @@ function setProperties(requestData: Record<string, unknown>) {
 	propertyNames.sort();
 	if (hasParent) propertyNames.push("Parent");
 
+	// JSON's null is no key at all here, so a request to clear a property arrives without it.
+	if (propertyNames.size() === 0) {
+		return {
+			error: "properties has no value to set. A null does not reach Studio: to clear a property such as PrimaryPart, use execute_luau.",
+			instancePath: getInstancePath(instance),
+			instanceRef: getInstanceReference(instance),
+		};
+	}
+
 	if (propertyNames.includes("Source")) {
 		return {
 			error: "Source cannot be set through set_properties; use set_script_source instead",
@@ -95,7 +110,7 @@ function setProperties(requestData: Record<string, unknown>) {
 	for (const property of propertyNames) {
 		const [success, result] = pcall(() => {
 			const previous = readProperty(inst, property);
-			const requested = resolvePropertyValue(instance, property, properties[property]);
+			const requested = resolvePropertyValue(instance, property, previous, properties[property]);
 			return { previous, requested };
 		});
 		if (!success) {

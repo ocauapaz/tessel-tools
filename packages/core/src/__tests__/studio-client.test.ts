@@ -10,10 +10,11 @@ function failingBridge(message: string): BridgeService {
 }
 
 describe('Studio client timeouts', () => {
-  test('a request nobody took says the plugin is not answering', async () => {
+  test('a request nobody took says that nothing was done and what to look at in Studio', async () => {
     const client = new StudioHttpClient(failingBridge(REQUEST_TIMEOUT));
-    await expect(client.request('/api/delete-script-lines', {}, 'place:1', 'edit'))
-      .rejects.toThrow(/plugin connection timeout/);
+    const failure = client.request('/api/delete-script-lines', {}, 'place:1', 'edit');
+    await expect(failure).rejects.toThrow(/did not take \/api\/delete-script-lines in time, so nothing was done.*MCP server is on/);
+    await expect(failure).rejects.not.toThrow(/plugin/);
   });
 
   test('a request Studio took says the change may have landed', async () => {
@@ -31,23 +32,23 @@ describe('Studio client timeouts', () => {
   });
 });
 
-describe('an older plugin', () => {
+describe('an older runtime in Studio', () => {
   function answering(response: unknown): BridgeService {
     const bridge = new BridgeService();
     bridge.sendRequest = async () => response;
     return bridge;
   }
 
-  test('an endpoint the plugin has no handler for says the plugin is older than the server', async () => {
+  test('an endpoint the runtime has no handler for says the runtime is older than the server', async () => {
     const client = new StudioHttpClient(answering({ error: 'Unknown endpoint: /api/animation-rig' }));
     await expect(client.request('/api/animation-rig', {}, 'place:1', 'edit')).resolves.toEqual({
-      error: 'The Studio plugin is older than this MCP server: it has no /api/animation-rig, so nothing was done. '
-        + 'Reinstall the plugin from this server\'s build, restart Studio, and try again.',
+      error: 'The runtime this MCP server loads into Studio is older than the server: it has no /api/animation-rig, so nothing was done. '
+        + 'Update or build the server again, start it again, and retry.',
       errorCode: 'plugin_outdated',
     });
   });
 
-  test('any other answer, an error included, comes back as the plugin gave it', async () => {
+  test('any other answer, an error included, comes back as Studio gave it', async () => {
     const refusal = { error: 'game.Workspace.Guard already exists.', errorCode: 'target_exists' };
     await expect(new StudioHttpClient(answering(refusal)).request('/api/animation-rig', {}, 'place:1', 'edit')).resolves.toEqual(refusal);
     // Another endpoint's name in the message is not this request's.

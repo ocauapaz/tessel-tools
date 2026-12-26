@@ -67,6 +67,17 @@ export type HeadlessPlaceCloser = (instanceId: string) => Promise<string>;
 
 /** How long a headless Studio gets to exit by itself after it closed its place. */
 const HEADLESS_EXIT_WAIT_MS = 20_000;
+/** How often a wait for a process to end asks whether its id is still in use, which starts no process. */
+const PROCESS_ID_POLL_MS = 25;
+/**
+ * How long a process list still tells how the managed Studios are, while each of their ids stays in use: a little over
+ * the 5 s between two looks of the coordinator, each of which finds the ids in use and holds the list for as long again.
+ */
+const PROCESS_LIST_HOLDS_MS = 7_000;
+
+/** Why a launch failed whose Studio did not reach this server before its deadline. */
+export const LAUNCH_NOT_CONNECTED =
+  "Studio launched, but it did not connect before the timeout. Check that Studio's MCP server is on, in its Assistant settings.";
 
 export type StudioLaunchState = ManagedInstanceLifecycleState;
 
@@ -159,6 +170,8 @@ type StudioLaunchControl = {
   abort: () => unknown | Promise<unknown>;
 };
 
+/** The launches of this process: none is an orphan, also while it has no control yet or its close is still being written. */
+const launchedHere = new Set<string>();
 const retainedLaunchControls = new Map<string, StudioLaunchControl>();
 
 export interface StudioProcessAdapter {
@@ -168,6 +181,8 @@ export interface StudioProcessAdapter {
   resolveStudioExe?: () => string | Promise<string>;
   spawnStudio?: (exe: string, args: string[], options: Parameters<typeof spawn>[2]) => StudioChildProcess | Promise<StudioChildProcess>;
   currentBootId?: () => string | Promise<string>;
+  /** Whether a process id is in use. Without it, an adapter's Studios are only ever told apart by a list. */
+  isProcessAlive?: (processId: number) => boolean;
 }
 
 export interface StudioInstanceManagerOptions {
@@ -242,7 +257,7 @@ export class StudioLaunchPreDispatchError extends Error {
 
 export type ManagedStudioCloseResult =
   | { status: 'closed'; launchId?: string; instanceId?: string; /** What Studio's save answered, for a headless Studio that saved its place. */ saved?: string }
-  | { status: 'already_closed'; launchId?: string; instanceId?: string }
+  | { status: 'already_closed'; launchId?: string; instanceId?: string; /** Closed before this call, so a Studio connected under its id now is another one. */ earlier?: true }
   | { status: 'not_found'; launchId?: string; instanceId?: string };
 
 function run(command: string, args: string[], options: Record<string, unknown> = {}): string {
@@ -273,15 +288,18 @@ export function isWsl(): boolean {
 /**
  * The PowerShell that lists the running processes of one name as JSON, and prints nothing when there is none.
  *
- * `Get-Process <name> -ErrorAction SilentlyContinue` alone ends with exit code 1 when no such process runs, which
- * the caller read as a failed observation: closing a Studio that had already exited then failed with "Cannot verify
- * the managed Studio process", and the Studio launched next ran beside one that was never closed.
+ * .NET alone, no cmdlet: `Get-Process` and `ConvertTo-Json` load their modules in each new PowerShell, which cost as
+ * much again as its start (p50 2.0 s against 1.2 s on 2026-12-24). A process whose start time cannot be read has no
+ * identity, so it is left out, and one whose path cannot be read has none. It ends with exit code 0 when no such
+ * process runs: a code of 1 was once read as a failed observation, and a Studio that had exited could not be closed.
  */
 export function windowsProcessListScript(name: string): string {
-  return `$found = @(Get-Process ${name} -ErrorAction SilentlyContinue); if ($found.Count -eq 0) { exit 0 }; ` +
-    '$found | ForEach-Object { [PSCustomObject]@{ Id = $_.Id; Name = $_.Name; Path = $_.Path; ' +
-    'MainWindowTitle = $_.MainWindowTitle; StartTimeUtcFileTime = $_.StartTime.ToUniversalTime().ToFileTimeUtc().ToString() } } | ' +
-    'ConvertTo-Json -Compress';
+  return "function q($s) { if ($null -eq $s) { 'null' } else { '\"' + (([string]$s) -replace '([\\\\\"])', '\\$1' -replace '[\\x00-\\x1f]', ' ') + '\"' } }; " +
+    `$rows = foreach ($p in [System.Diagnostics.Process]::GetProcessesByName('${name}')) { ` +
+    'try { $started = $p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch { continue }; ' +
+    '$path = $null; try { $path = $p.MainModule.FileName } catch { }; ' +
+    "'{\"Id\":' + $p.Id + ',\"Name\":' + (q $p.ProcessName) + ',\"Path\":' + (q $path) + ',\"MainWindowTitle\":' + (q $p.MainWindowTitle) + ',\"StartTimeUtcFileTime\":\"' + $started + '\"}' }; " +
+    "if ($rows) { '[' + (@($rows) -join ',') + ']' }";
 }
 
 function powershell(script: string): string {
@@ -1517,6 +1535,7 @@ const WINDOWS_BOOT_TIME_SCRIPT = '(Get-CimInstance Win32_OperatingSystem).LastBo
  * A failed lookup is not kept: the next call tries again.
  */
 let windowsBootTime: string | undefined;
+let windowsBootTimeLookup: Promise<string> | undefined;
 
 export function currentBootId(): string {
   if (process.platform === 'linux') {
@@ -1556,7 +1575,8 @@ async function currentBootIdAsync(): Promise<string> {
   }
   if (process.platform === 'win32' || isWsl()) {
     try {
-      return windowsBootTime ??= await powershellAsync(WINDOWS_BOOT_TIME_SCRIPT);
+      // Two that ask at the same time wait for one lookup.
+      return windowsBootTime ??= await (windowsBootTimeLookup ??= powershellAsync(WINDOWS_BOOT_TIME_SCRIPT).finally(() => { windowsBootTimeLookup = undefined; }));
     } catch {
       // Fall through to a stable best-effort value.
     }
@@ -1648,6 +1668,8 @@ export class StudioInstanceManager {
   private coordinatorTimer?: ReturnType<typeof setInterval>;
   private coordinatorRefresh?: Promise<void>;
   private cachedSnapshot?: StudioProcessSnapshot;
+  /** The coordinator's last look that found every id of `cachedSnapshot` still in use. */
+  private snapshotHeldAt = 0;
   private snapshotInFlight?: Promise<StudioProcessSnapshot>;
   private launchQueue: Promise<void> = Promise.resolve();
   /** Set by the tools, which reach Studio; without it a headless Studio is stopped like any other. */
@@ -1684,8 +1706,8 @@ export class StudioInstanceManager {
   }
 
   async list(): Promise<ManagedStudioInstance[]> {
-    const snapshot = await this.getProcessSnapshot();
-    await this.sweepRegistry(snapshot);
+    const snapshot = await this.sweepOpenRecords();
+    if (snapshot === undefined) return [];
     for (const record of [...this.managedByInstanceId.values(), ...this.pending]) {
       await this.refresh(record, snapshot);
     }
@@ -1706,8 +1728,7 @@ export class StudioInstanceManager {
   }
 
   async get(instanceId: string): Promise<ManagedStudioInstance | undefined> {
-    const snapshot = await this.getProcessSnapshot();
-    await this.sweepRegistry(snapshot);
+    const snapshot = await this.sweepOpenRecords();
     const memoryRecord = this.managedByInstanceId.get(instanceId);
     if (memoryRecord) return this.refresh(memoryRecord, snapshot);
     const registryRecord = await this.registry.findAnyByInstanceId(instanceId);
@@ -1715,8 +1736,7 @@ export class StudioInstanceManager {
   }
 
   async getByLaunchId(launchId: string): Promise<ManagedStudioInstance | undefined> {
-    const snapshot = await this.getProcessSnapshot();
-    await this.sweepRegistry(snapshot);
+    const snapshot = await this.sweepOpenRecords();
     const memoryRecord = [...this.managedByInstanceId.values(), ...this.pending]
       .find((record) => record.recordId === launchId);
     if (memoryRecord) return this.refresh(memoryRecord, snapshot);
@@ -1825,8 +1845,9 @@ export class StudioInstanceManager {
   }
 
   async attachInstanceId(record: ManagedStudioInstance, instanceId: string): Promise<void> {
-    const snapshot = await this.getProcessSnapshot(true);
-    await this.reconcileFromPositiveEvidence(record, snapshot);
+    // Only a record that was closed needs the processes: they can show that its Studio runs after all.
+    const wasClosed = record.closedAt !== undefined;
+    if (wasClosed) await this.reconcileFromPositiveEvidence(record, await this.getProcessSnapshot(true));
     if (record.closedAt !== undefined || record.state === 'failed' || record.state === 'exited') return;
     if (record.instanceId && record.instanceId !== instanceId) return;
     record.instanceId = instanceId;
@@ -1835,6 +1856,8 @@ export class StudioInstanceManager {
     this.clearConnectionTimer(record);
     this.pending.delete(record);
     this.managedByInstanceId.set(instanceId, record);
+    // The background refresh may have ended with the record that looked closed.
+    if (wasClosed) this.startCoordinator(record);
     await this.persist(record);
   }
 
@@ -1878,7 +1901,7 @@ export class StudioInstanceManager {
     providedSnapshot?: StudioProcessSnapshot,
   ): Promise<ManagedStudioInstance> {
     if (record.closedAt !== undefined) return record;
-    const snapshot = providedSnapshot ?? (await this.getProcessSnapshot());
+    const snapshot = providedSnapshot ?? (await this.snapshotFor([record]));
     await this.applyProcessObservation(
       record,
       this.observeRecord(record, snapshot),
@@ -1892,7 +1915,7 @@ export class StudioInstanceManager {
     ) {
       return this.markFailed(
         record,
-        "Studio launched, but the MCP plugin did not connect before timeout.",
+        LAUNCH_NOT_CONNECTED,
       );
     }
     return record;
@@ -1911,8 +1934,7 @@ export class StudioInstanceManager {
   }
 
   private async launchSerialized(options: StudioLaunchOptions): Promise<ManagedStudioInstance> {
-    const initialSnapshot = await this.getProcessSnapshot(true);
-    await this.sweepRegistry(initialSnapshot);
+    await this.sweepOpenRecords();
     const processEnvironment = parseStudioProcessEnvironmentPatch(options.processEnvironment);
     const studioWorkingDirectory = parseStudioWorkingDirectory(options.studioWorkingDirectory);
     if (
@@ -1929,7 +1951,11 @@ export class StudioInstanceManager {
     }
     const preparedOptions = prepareStudioLaunchOptions(options);
     const bootId = await this.getCurrentBootId();
-    const before = new Set(initialSnapshot.status === 'ok' ? initialSnapshot.processes.map((proc) => proc.Id) : []);
+    // The Studios that run already, for a launch whose new process is found by comparing lists: the Windows launcher names it.
+    const { launcher } = lifecycleCapabilities.processIdentity;
+    const namedByLauncher = launcher === 'windows-retained' || launcher === 'wsl-windows-retained';
+    const initialSnapshot = namedByLauncher ? undefined : await this.getProcessSnapshot(true);
+    const before = new Set(initialSnapshot?.status === 'ok' ? initialSnapshot.processes.map((proc) => proc.Id) : []);
     const exe = preparedOptions.studioExecutable ??
       (this.processAdapter.resolveStudioExe ? await this.processAdapter.resolveStudioExe() : await resolveStudioExeAsync());
     const vinegar = launchesThroughVinegar(preparedOptions, this.processAdapter) ? requireVinegar() : undefined;
@@ -1969,10 +1995,7 @@ export class StudioInstanceManager {
         };
       } else if (this.processAdapter.spawnStudio) {
         proc = await this.processAdapter.spawnStudio(exe, args, spawnOptions);
-      } else if (
-        lifecycleCapabilities.processIdentity.launcher === 'windows-retained' ||
-        lifecycleCapabilities.processIdentity.launcher === 'wsl-windows-retained'
-      ) {
+      } else if (namedByLauncher) {
         proc = await this.windowsStudioLauncher(
           exe,
           args,
@@ -2069,6 +2092,7 @@ export class StudioInstanceManager {
       consecutiveConfirmedMisses: 0,
     };
     this.pending.add(record);
+    launchedHere.add(record.recordId!);
     try {
       // Persist before returning control to the child-process lifecycle. Once
       // Studio exists, callers must always have a durable launch_id with which
@@ -2191,14 +2215,13 @@ export class StudioInstanceManager {
     const record = await this.getByLaunchId(launchId);
     if (!record) return { status: 'not_found', launchId };
     if (record.closedAt !== undefined) {
-      return { status: 'already_closed', launchId, instanceId: record.instanceId };
+      return { status: 'already_closed', launchId, instanceId: record.instanceId, earlier: true };
     }
     return this.close(record);
   }
 
   async closeByInstanceId(instanceId: string): Promise<ManagedStudioCloseResult> {
-    const snapshot = await this.getProcessSnapshot(true);
-    await this.sweepRegistry(snapshot);
+    await this.sweepOpenRecords();
     const memoryRecord = this.managedByInstanceId.get(instanceId);
     if (memoryRecord) return this.close(memoryRecord);
 
@@ -2217,7 +2240,7 @@ export class StudioInstanceManager {
         reason: 'closed_at_present',
         action: 'retained_terminal_record_and_cleaned_baseplate',
       });
-      return { status: 'already_closed', launchId: registryRecord.recordId, instanceId };
+      return { status: 'already_closed', launchId: registryRecord.recordId, instanceId, earlier: true };
     }
 
     return this.close(this.fromRegistryRecord(registryRecord));
@@ -2231,6 +2254,7 @@ export class StudioInstanceManager {
         status: "already_closed",
         launchId: record.recordId,
         instanceId: record.instanceId,
+        earlier: true,
       };
     }
     const processId = record.nativeProcessId ?? record.spawnPid;
@@ -2262,8 +2286,8 @@ export class StudioInstanceManager {
       };
     }
 
-    const snapshot = await this.getProcessSnapshot(true);
-    const observation = this.observeRecord(record, snapshot);
+    // The stop checks the process id and its start time once more, in the call that ends it.
+    const observation = this.observeRecord(record, await this.snapshotFor([record], true));
     if (observation.status === "unknown") {
       await this.applyProcessObservation(record, observation);
       throw new Error(
@@ -2354,10 +2378,15 @@ export class StudioInstanceManager {
   /** Whether the record's process stopped running within `timeoutMs`. */
   private async exitedWithin(record: ManagedStudioInstance, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
+    const processId = record.nativeProcessId ?? record.spawnPid;
     for (;;) {
-      if (this.observeRecord(record, await this.getProcessSnapshot(true)).status === 'not_running') return true;
-      if (Date.now() >= deadline) return false;
-      await delay(500);
+      const inUse = this.processIdInUse(processId);
+      if (inUse === false) return true;
+      const late = Date.now() >= deadline;
+      // An id still in use may be another process's by now, so the end of the wait reads the list too.
+      if ((inUse === undefined || late) && this.observeRecord(record, await this.getProcessSnapshot(true)).status === 'not_running') return true;
+      if (late) return false;
+      await delay(inUse === undefined ? 500 : PROCESS_ID_POLL_MS);
     }
   }
 
@@ -2426,6 +2455,32 @@ export class StudioInstanceManager {
     return undefined;
   }
 
+  /** Whether a process id is in use, asked without a process list; undefined where only a list can tell. */
+  private processIdInUse(processId: number | undefined): boolean | undefined {
+    if (processId === undefined) return undefined;
+    if (this.processAdapter.isProcessAlive) return this.processAdapter.isProcessAlive(processId);
+    if (this.processAdapter.observeStudioProcesses || this.processAdapter.listStudioProcesses) return undefined;
+    return process.platform === 'win32' ? isProcessAlive(processId) : undefined;
+  }
+
+  /** The last process list while it still tells how these Studios are, else a new one: on Windows each list starts PowerShell. */
+  private async snapshotFor(records: ReadonlyArray<Pick<ManagedStudioInstance, 'nativeProcessId' | 'spawnPid'>>, force = false): Promise<StudioProcessSnapshot> {
+    const last = this.cachedSnapshot;
+    const holds = last?.status === 'ok' &&
+      Date.now() - Math.max(last.observedAt, this.snapshotHeldAt) <= PROCESS_LIST_HOLDS_MS &&
+      records.every((record) => this.processIdInUse(record.nativeProcessId ?? record.spawnPid) === true);
+    return holds ? last : this.getProcessSnapshot(force);
+  }
+
+  /** Sweeps the registry against the processes, and answers their list; undefined when no Studio is managed, so none is read. */
+  private async sweepOpenRecords(): Promise<StudioProcessSnapshot | undefined> {
+    const open = [...await this.registry.listOpen({}), ...this.managedByInstanceId.values(), ...this.pending];
+    if (open.length === 0) return undefined;
+    const [snapshot] = await Promise.all([this.snapshotFor(open), this.getCurrentBootId()]);
+    await this.sweepRegistry(snapshot);
+    return snapshot;
+  }
+
   private async getProcessSnapshot(force = false): Promise<StudioProcessSnapshot> {
     const now = Date.now();
     if (!force && this.snapshotCacheMs > 0 && this.cachedSnapshot && now - this.cachedSnapshot.observedAt <= this.snapshotCacheMs) {
@@ -2489,13 +2544,12 @@ export class StudioInstanceManager {
 
   private async sweepRegistry(snapshot: StudioProcessSnapshot): Promise<void> {
     const sweepOptions = await this.registrySweepOptions(snapshot);
-    await this.registry.sweep(sweepOptions);
-    const persisted = await this.registry.listOpenUnchecked();
-    for (const registryRecord of persisted) {
+    for (const registryRecord of await this.registry.listOpen(sweepOptions)) {
       const ownerPid = registryRecord.ownerPid;
       if (
         registryRecord.processAuthorizationState === "released" ||
         this.launchControls.has(registryRecord.recordId) ||
+        launchedHere.has(registryRecord.recordId) ||
         registryRecord.bootId !== sweepOptions.currentBootId ||
         ownerPid === undefined ||
         (ownerPid !== process.pid && isProcessAlive(ownerPid))
@@ -2680,8 +2734,8 @@ export class StudioInstanceManager {
     if (record.state === 'launching' && record.connectionDeadlineAt !== undefined) {
       const timeout = setTimeout(() => {
         this.runInBackground(
-          'persisting a Studio plugin connection timeout',
-          this.markFailed(record, 'Studio launched, but the MCP plugin did not connect before timeout.'),
+          'persisting a Studio connection timeout',
+          this.markFailed(record, LAUNCH_NOT_CONNECTED),
         );
       }, Math.max(0, record.connectionDeadlineAt - Date.now()));
       if (typeof timeout === 'object' && 'unref' in timeout) timeout.unref();
@@ -2710,9 +2764,20 @@ export class StudioInstanceManager {
     this.connectionTimers.delete(record.recordId);
   }
 
+  /** On Windows a list starts PowerShell (about 0.5 s of CPU), so a look takes one only for a new launch or an id that is gone. */
   private async refreshOwnedRecords(): Promise<void> {
-    const snapshot = await this.getProcessSnapshot(true);
-    await this.sweepRegistry(snapshot);
+    const owned = [...this.managedByInstanceId.values(), ...this.pending];
+    if (owned.length === 0) {
+      // The next launch starts it again.
+      clearInterval(this.coordinatorTimer);
+      this.coordinatorTimer = undefined;
+      return;
+    }
+    const last = this.cachedSnapshot;
+    const listed = last !== undefined && owned.every((record) => record.launchedAt <= last.observedAt);
+    const snapshot = await (listed ? this.snapshotFor(owned, true) : this.getProcessSnapshot(true));
+    if (snapshot === last) this.snapshotHeldAt = Date.now();
+    else await this.sweepRegistry(snapshot);
     for (const record of [...this.managedByInstanceId.values(), ...this.pending]) {
       await this.refresh(record, snapshot);
     }
@@ -2734,6 +2799,8 @@ export class StudioInstanceManager {
   ): Promise<void> {
     if (record.closedAt !== undefined) return;
     const previousObservationAt = record.lastProcessObservationAt;
+    // The same process list as before: the record says so already, and each write waits for the disk.
+    if (observation.status === 'running' && record.processObservationStatus === 'running' && previousObservationAt === observation.observedAt) return;
     record.lastProcessObservationAt = observation.observedAt;
 
     if (observation.status === 'unknown') {
@@ -2809,7 +2876,7 @@ export class StudioInstanceManager {
   }
 
   private async persist(record: ManagedStudioInstance): Promise<void> {
-    await this.registry.upsert(this.toRegistryRecord(record));
+    await this.registry.upsert(() => this.toRegistryRecord(record));
   }
 
   private toRegistryRecord(record: ManagedStudioInstance): ManagedInstanceRegistryRecord {

@@ -11,6 +11,7 @@ import * as os from 'os';
 import * as path from 'path';
 import osModule from 'os';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import { autoClock } from './auto-clock.js';
 import { BridgeService } from '../bridge-service.js';
 import { acquireSourceWriteLock } from '../rojo/file-write-lock.js';
 import { stubWindowsProcessObserver } from './rojo-process-observer-fixture.js';
@@ -177,8 +178,13 @@ async function setup(options: {
     return answers[endpoint](data);
   };
   (tools as unknown as { _resolveInstanceId: unknown })._resolveInstanceId = () => 'place:1';
+  const sourcemapRuns = { count: 0 };
   tools.rojo = new RojoIntegration({
-    run: async (args) => (args[0] === '--version' ? 'Rojo 7.7.0' : JSON.stringify(sourcemapOf(root, options.omit))),
+    run: async (args) => {
+      if (args[0] === '--version') return 'Rojo 7.7.0';
+      sourcemapRuns.count += 1;
+      return JSON.stringify(sourcemapOf(root, options.omit));
+    },
     ignored: async () => new Set(),
     probe: async () => ({ reachable: false }),
   });
@@ -198,7 +204,9 @@ async function setup(options: {
     walk(path.join(root, 'src'));
     return files.sort();
   };
-  return { tools, calls, root, studioBuilds, listing };
+  // Counted from the link on: what the changes themselves cost.
+  sourcemapRuns.count = 0;
+  return { tools, calls, root, studioBuilds, listing, sourcemapRuns };
 }
 
 const build = (tools: RobloxStudioTools, root = 'game.ServerScriptService') =>
@@ -257,6 +265,7 @@ describe('new scripts on a Rojo-linked place', () => {
   });
 
   test('Rojo not delivering: the files stay saved, sync is pending, Studio is never built', async () => {
+    autoClock();
     const { tools, studioBuilds, listing } = await setup({
       delivers: false,
       tops: [top('game.ServerScriptService', { name: 'Util', className: 'ModuleScript', source: '' })],
@@ -271,7 +280,7 @@ describe('new scripts on a Rojo-linked place', () => {
     expect(result.hint).toMatch(/rojo serve/);
     expect(listing()).toContain('src/Util.luau');
     expect(studioBuilds()).toEqual([]);
-  }, 15_000);
+  });
 
   test('a script going somewhere the project has no folder is built in Studio, and says so', async () => {
     const { tools, studioBuilds, listing } = await setup({
@@ -473,12 +482,13 @@ describe('removals, renames and moves on a Rojo-linked place', () => {
   });
 
   test('a removal Rojo has not delivered is pending, with the files already gone', async () => {
+    autoClock();
     const { tools, listing } = await setup({ live: [removeMain()], delivers: false });
     const result = await build(tools);
     expect(result.saved.sync).toBe('pending');
     expect(listing()).toEqual([]);
     fs.rmSync(result.saved.backup, { recursive: true, force: true });
-  }, 15_000);
+  });
 
   test('removing a script Studio holds different text for is a conflict, and nothing changes', async () => {
     const { tools, listing, studioBuilds } = await setup({
@@ -582,7 +592,55 @@ describe('removals, renames and moves on a Rojo-linked place', () => {
     const { tools, calls, studioBuilds } = await setup({ properties: { path: MAIN, className: 'Script', properties: ['Disabled'] } });
     await tools.setProperties(MAIN, { Disabled: true });
     expect(studioBuilds()).toHaveLength(1);
-    expect(calls.filter((call) => call.endpoint === '/api/set-properties').map((call) => call.data.planOnly === true)).toEqual([true, false]);
+    // Neither Name nor Parent is set, so nothing the project holds can change and no plan is asked for first.
+    expect(calls.filter((call) => call.endpoint === '/api/set-properties').map((call) => call.data.planOnly === true)).toEqual([false]);
+  });
+
+  test('a property edit to an instance the project does not hold never runs rojo', async () => {
+    const { tools, studioBuilds, sourcemapRuns } = await setup({
+      live: [live({ op: 'set', path: 'game.Workspace.Door', className: 'Part', properties: ['Color'] })],
+    });
+    const result = await build(tools, 'game.Workspace');
+    expect(studioBuilds()).toHaveLength(1);
+    expect(result.persistence).toBeUndefined();
+    expect(sourcemapRuns.count).toBe(0);
+  });
+
+  test('changes that need the project map run rojo once, until a file is added, removed or renamed', async () => {
+    const { tools, root, studioBuilds, sourcemapRuns } = await setup({
+      live: [live({ op: 'remove', path: 'game.Workspace.Door', className: 'Part' })],
+    });
+    for (let round = 0; round < 3; round += 1) await build(tools, 'game.Workspace');
+    expect(studioBuilds()).toHaveLength(3);
+    expect(sourcemapRuns.count).toBe(1);
+
+    fs.writeFileSync(path.join(root, 'src', 'New.luau'), 'return {}\n');
+    await build(tools, 'game.Workspace');
+    expect(sourcemapRuns.count).toBe(2);
+  });
+
+  test('a plan never uses a map the project outgrew: a script added on disk is found by the next rename', async () => {
+    const { tools, root, sourcemapRuns } = await setup({
+      live: [live({ op: 'set', path: 'game.ServerScriptService.Late', className: 'ModuleScript', name: 'Later', scripts: [{ path: 'game.ServerScriptService.Late', revision: sourceRevision('return 1\n') }] })],
+    });
+    // Not a file yet: the project does not hold it, so Studio renames it.
+    expect((await build(tools)).saved).toBeUndefined();
+    fs.writeFileSync(path.join(root, 'src', 'Late.luau'), 'return 1\n');
+    expect((await build(tools)).saved.renamed).toEqual([{ from: path.join('src', 'Late.luau'), to: path.join('src', 'Later.luau') }]);
+    // One map for each state of the files, and the check of what the rename made, which always asks Rojo.
+    expect(sourcemapRuns.count).toBe(3);
+  });
+
+  test('a saved build is always checked by a new rojo run, whose map serves the next change', async () => {
+    const { tools, sourcemapRuns } = await setup({
+      tops: [top('game.ServerScriptService', { name: 'Util', className: 'ModuleScript', source: 'return {}' })],
+    });
+    expect((await build(tools)).saved.sync).toBe('synced');
+    // The plan's map, then the check of the saved files.
+    expect(sourcemapRuns.count).toBe(2);
+    // The same build again finds its name taken, in the map that check read.
+    expect((await build(tools)).error).toMatch(/already has a child named Util/);
+    expect(sourcemapRuns.count).toBe(2);
   });
 
   test('an edit to something the project owns, or to an instance inside a model file, stays in Studio and says so', async () => {
@@ -643,6 +701,7 @@ describe('what a removal or rename must never take with it', () => {
   });
 
   test('a Studio read that fails never counts as the instance being gone', async () => {
+    autoClock();
     const { tools, listing } = await setup({ live: [removeMain()] });
     const original = (tools as unknown as { _callSingle: (endpoint: string, data: Record<string, unknown>) => Promise<unknown> })._callSingle;
     (tools as unknown as { _callSingle: unknown })._callSingle = async (endpoint: string, data: Record<string, unknown>) => {
@@ -653,7 +712,7 @@ describe('what a removal or rename must never take with it', () => {
     expect(result.saved.sync).toBe('pending');
     expect(listing()).toEqual([]);
     fs.rmSync(result.saved.backup, { recursive: true, force: true });
-  }, 15_000);
+  });
 });
 
 describe('other Tessel writers saving the same scripts', () => {

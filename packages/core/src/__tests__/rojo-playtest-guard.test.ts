@@ -2,8 +2,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import { BridgeService } from '../bridge-service.js';
 import {
   RojoPlaytestGuard,
+  START_CHECK_ENDPOINT,
   type RojoPlaytestAdmission,
   type RojoScriptObservation,
   type RojoScriptResolution,
@@ -224,6 +226,48 @@ describe('RojoPlaytestGuard primary ledger', () => {
     commit(subject, replacement);
     expectRefusal(await start(subject), 'rojo_sync_pending', tracked.file);
     expect(other.inspect).not.toHaveBeenCalled();
+  });
+});
+
+describe('RojoPlaytestGuard start check', () => {
+  // The desktop presses Play over its own link to Studio, so it asks for the verdict through the bridge's proxy.
+  const check = async (subject: RojoPlaytestGuard, instanceId = 'primary') => subject.beforeRequest(START_CHECK_ENDPOINT, instanceId);
+
+  test('answers what a start would be told, without a start and without holding the writers', async () => {
+    const subject = guard();
+    const tracked = script();
+    expect(await check(subject)).toEqual({ refusal: { success: true } });
+    commit(subject, tracked.entry);
+    expectRefusal(await check(subject), 'rojo_sync_pending', tracked.file);
+    subject.abortWrite(subject.beginWrite(tracked.entry));
+    tracked.state.studio.revision = sourceRevision('new\n');
+    expect(await check(subject)).toEqual({ refusal: { success: true } });
+    subject.abortWrite(subject.beginWrite(tracked.entry));
+  });
+
+  test('a bridge answers it itself: Studio gets no request', async () => {
+    const bridge = new BridgeService();
+    const subject = guard();
+    bridge.setRequestAdmission((endpoint, id) => subject.beforeRequest(endpoint, id));
+    await expect(bridge.sendRequest(START_CHECK_ENDPOINT, {}, 'primary', 'edit', 500)).resolves.toEqual({ success: true });
+  });
+
+  test('scripts after the first are read side by side, and the first refusal in write order is the answer', async () => {
+    const subject = guard();
+    let reading = 0;
+    let most = 0;
+    const scripts = Array.from({ length: 10 }, (_, index) => script(`S${index}`, 'primary', 'new\n', index === 4 || index === 7 ? 'old\n' : 'new\n'));
+    for (const tracked of scripts) {
+      tracked.entry.inspect = async () => {
+        most = Math.max(most, ++reading);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        reading -= 1;
+        return { ...tracked.state.studio };
+      };
+      commit(subject, tracked.entry);
+    }
+    expectRefusal(await check(subject), 'rojo_sync_pending', scripts[4].file);
+    expect(most).toBe(8);
   });
 });
 

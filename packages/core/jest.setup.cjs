@@ -14,3 +14,12 @@ const { join } = require('node:path');
 
 process.env.ROBLOXSTUDIO_MCP_MANAGED_INSTANCE_REGISTRY_DIR =
   mkdtempSync(join(tmpdir(), 'tessel-test-registry-'));
+
+// Jest's timers leave `timers/promises` real, and a module takes its functions when it loads. A wait asks here, each
+// time, whether a test moves the clock (src/__tests__/auto-clock.ts): a real wait beside that clock comes hours late.
+const timers = require('node:timers/promises');
+const REAL_WAIT = Symbol.for('tessel.real-wait');
+// The worker keeps this module for the test files after this one.
+const realWait = timers[REAL_WAIT] ?? timers.setTimeout;
+Object.defineProperty(timers, REAL_WAIT, { value: realWait, configurable: true });
+timers.setTimeout = (...args) => (globalThis[Symbol.for('tessel.clock-wait')] ?? realWait)(...args);

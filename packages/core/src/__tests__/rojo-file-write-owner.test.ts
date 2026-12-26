@@ -5,6 +5,7 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import { autoClock } from './auto-clock.js';
 import { acquireSourceWriteLock, sourceWriteLockPath, SOURCE_WRITE_LOCK_STALE_MS } from '../rojo/file-write-lock.js';
 import childProcess from 'child_process';
 import { newSourceWriteOwner, observeSourceWriteProcess, readSourceWriteOwner, resetSourceWriteSelfIdentity, sourceWriteOwnerStatus, type SourceWriteOwner } from '../rojo/file-write-owner.js';
@@ -44,6 +45,7 @@ describe('Rojo write lease owner', () => {
     expect(sourceWriteOwnerStatus({ ...owner, host: 'another-host' }, { status: 'missing' })).toBe('unknown');
   });
   test('a stale but live owner remains exclusive and busy fails without waiting', async () => {
+    autoClock();
     // Another live process: the parent, with the start identity the OS boundary reports for it.
     const parent = observeSourceWriteProcess(process.ppid);
     if (parent.status !== 'running') throw new Error('the parent process must be observable here');
@@ -51,7 +53,8 @@ describe('Rojo write lease owner', () => {
     stale(owner);
     const started = Date.now();
     await expect(acquireSourceWriteLock(file)).rejects.toMatchObject({ code: 'ELOCKED', message: expect.stringContaining(`Lease: ${lockPath}`) });
-    expect(Date.now() - started).toBeLessThan(1000);
+    // The clock moves only when the code waits.
+    expect(Date.now() - started).toBe(0);
     expect(readSourceWriteOwner(lockPath)).toEqual(owner);
   });
   test('a lease this process left behind is taken back once stale, but one it still holds is not', async () => {
@@ -76,6 +79,7 @@ describe('Rojo write lease owner', () => {
     expect(fs.existsSync(lockPath)).toBe(false);
   });
   test('a release that meets another writer\'s guard waits it out instead of leaving the lease behind', async () => {
+    autoClock();
     const lease = await acquireSourceWriteLock(file);
     fs.mkdirSync(`${lockPath}.guard`);
     setTimeout(() => fs.rmdirSync(`${lockPath}.guard`), 120);
@@ -83,6 +87,7 @@ describe('Rojo write lease owner', () => {
     expect(fs.existsSync(lockPath)).toBe(false);
   });
   test('a release blocked past its retries keeps trying in the background', async () => {
+    autoClock();
     const lease = await acquireSourceWriteLock(file);
     fs.mkdirSync(`${lockPath}.guard`);
     await expect(lease.release()).rejects.toMatchObject({ code: 'EMETADATARECOVERY' });
@@ -91,7 +96,7 @@ describe('Rojo write lease owner', () => {
     // The first background attempt runs 2 s after the in-call retries end.
     await new Promise((resolve) => setTimeout(resolve, 2_500));
     expect(fs.existsSync(lockPath)).toBe(false);
-  }, 10_000);
+  });
   test('an owner that could not verify its own start identity is reclaimed only once its process is gone', () => {
     const owner = { ...newSourceWriteOwner(), startedAt: `${process.platform}:unverified` };
     expect(readSourceWriteOwner((() => { stale(owner); return lockPath; })())).toEqual(owner);
@@ -206,6 +211,7 @@ describe('Rojo write lease owner', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('old\n');
   });
   test('real library heartbeat compromise can release its unchanged namespace and the live bridge can retry', async () => {
+    autoClock();
     const lock = lockfile.lock.bind(lockfile);
     let failHeartbeat = false;
     let notifyCompromised!: () => void;

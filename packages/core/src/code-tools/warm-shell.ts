@@ -52,7 +52,8 @@ export type WarmShellDeps = Readonly<{
  * the script to the pipe's end and runs it (`powerShellRunner`, which ends with `marker`). An empty
  * script is Tessel ending a process it did not need. Before it waits it runs two command scripts of its
  * own in `folder`, where it waits, as the runner runs the command's, and writes nothing to each stream
- * once: their first use costs PowerShell several milliseconds, which the command paid (echo 22 to 11 ms).
+ * once: their first use costs PowerShell several milliseconds, which the command paid (echo 22 to 11 ms). It also uses
+ * the common cmdlets once, which takes about 0.2 s of a start that nobody waits for.
  */
 export function warmBootstrap(pipe: string, marker: string, folder: string = os.homedir()): string {
   return [
@@ -69,6 +70,15 @@ export function warmBootstrap(pipe: string, marker: string, folder: string = os.
     "$null = Invoke-Expression '[pscustomobject]@{ A = 0 } | Out-String'",
     // An error's text: its first one in a process took about 100 ms to format.
     "$null = Write-Error 'warm' 2>&1 | Out-String",
+    // The cmdlets most commands use, on PowerShell's own folder: the first use of each costs 5 to 100 ms.
+    "$null = Get-ChildItem -LiteralPath $PSHOME | Select-Object -First 3 | Out-String",
+    "$__tesselFile = Get-ChildItem -LiteralPath $PSHOME -File | Select-Object -First 1",
+    "$null = $__tesselFile | Out-String",
+    "$null = Get-Content -LiteralPath $__tesselFile.FullName -TotalCount 1",
+    "$null = Test-Path -LiteralPath $__tesselFile.FullName; $null = Get-Item -LiteralPath $__tesselFile.FullName",
+    "$null = 'a' | Select-String a | Out-String; $null = Get-Date | Out-String",
+    "$null = 1, 2 | Where-Object { $_ } | ForEach-Object { $_ } | Sort-Object | Measure-Object | Out-String",
+    "Remove-Variable __tesselFile",
     `Invoke-Expression ${psQuote(warmShellScript("$null = 0", folder))} | Out-Default`,
     `Invoke-Expression ${psQuote(warmShellScript("$null = 1", folder))} | Out-Default`,
     "$__tesselCode = $null; $global:LASTEXITCODE = 0",

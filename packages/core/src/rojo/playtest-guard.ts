@@ -34,6 +34,7 @@ export interface TrackedRojoWrite {
 export type RojoWriteToken = symbol;
 export type RojoPlaytestRefusalCode = 'rojo_sync_pending' | 'rojo_sync_unknown' | 'rojo_write_in_progress';
 export interface RojoPlaytestAdmission {
+  /** The request's whole answer, given without Studio. */
   refusal?: Record<string, unknown>;
   error?: string;
   /** Release only after the admitted start RPC has settled, including failure. */
@@ -67,6 +68,15 @@ type FileObservation = { revision: string; missing?: false; error?: undefined }
   | { revision?: undefined; missing?: false; error: string };
 
 const START_ENDPOINTS = new Set(['/api/start-playtest', '/api/multiplayer-test-start']);
+/**
+ * Asks what a start would be told now, and starts nothing. The desktop presses Play over its own link to Studio, where
+ * no admission sees the start, so it sends this through the bridge's proxy first. The guard answers it itself: the
+ * endpoint exists in no Studio.
+ */
+export const START_CHECK_ENDPOINT = '/api/playtest-start-check';
+const MAY_START: RojoPlaytestAdmission = { refusal: { success: true } };
+/** Scripts read from Studio side by side once the first one has the Rojo project's map read: each is a round trip of its own. */
+const CHECKED_TOGETHER = 8;
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
 /** Match already resolved paths, including aliases of an existing source file. */
@@ -159,6 +169,7 @@ export class RojoPlaytestGuard {
   }
 
   beforeRequest(endpoint: string, instanceId: string): RojoPlaytestAdmission | Promise<RojoPlaytestAdmission> | undefined {
+    if (endpoint === START_CHECK_ENDPOINT) return this.checkStart(instanceId);
     if (!START_ENDPOINTS.has(endpoint)) return undefined;
     const candidates = historicalIdentities(this.identities, instanceId, this.equivalentIds(instanceId));
     const current = new Set(this.liveInstanceIds?.().filter(id => candidates.includes(id)) ?? []);
@@ -188,6 +199,15 @@ export class RojoPlaytestGuard {
     const ticket: StartTicket = { instanceId, fileKeys, studioOwner: entries[0].studioOwner ? { ...entries[0].studioOwner } : undefined };
     this.starts.add(ticket); // Synchronous: writers cannot enter during the first await.
     return this.validate(entries, ticket);
+  }
+
+  private checkStart(instanceId: string): RojoPlaytestAdmission | Promise<RojoPlaytestAdmission> {
+    const admission = this.beforeRequest('/api/start-playtest', instanceId);
+    if (admission === undefined) return MAY_START;
+    return Promise.resolve(admission).then((verdict) => {
+      verdict.done?.();
+      return verdict.refusal ? verdict : MAY_START;
+    });
   }
 
   private sameInstance(left: string, right: string): boolean {
@@ -235,9 +255,11 @@ export class RojoPlaytestGuard {
     let admitted = false;
     const verified = new Map<TrackedRojoWrite, string>();
     try {
-      for (const entry of entries) {
-        const refusal = await this.validateEntry(entry, verified);
+      for (let from = 0; from < entries.length;) {
+        const together = entries.slice(from, from + (from === 0 ? 1 : CHECKED_TOGETHER));
+        const refusal = (await Promise.all(together.map((entry) => this.validateEntry(entry, verified)))).find((refused) => refused !== undefined);
         if (refusal) return refusal;
+        from += together.length;
       }
       admitted = true;
       const recheck = () => {

@@ -43,6 +43,27 @@ describe('runtime log structured context', () => {
     expect(source).toMatch(/entries\.push\(\{[\s\S]*message: safeMessage,\s+data,[\s\S]*\}\);/);
   });
 
+  test.each(['edit', 'all'])('the logs of %s are asked for beside the multiplayer check, not after it', async (target) => {
+    const bridge = new BridgeService();
+    bridge.registerInstance({ pluginSessionId: 'edit-session', physicalSessionId: 'edit-session', instanceId: 'place:test', role: 'edit' });
+    const tools = new RobloxStudioTools(bridge);
+
+    const resultPromise = tools.getRuntimeLogs(target, undefined, 10, undefined, 'place:test');
+    resultPromise.catch(() => {});
+
+    // Neither has been answered yet: both are one wait for Studio, not two.
+    const asked = [await nextPendingRequest(bridge), await nextPendingRequest(bridge)];
+    expect(asked.map((one) => one.request.endpoint).sort()).toEqual(['/api/get-runtime-logs', '/api/multiplayer-test-state']);
+    for (const one of asked) {
+      bridge.resolveRequest(one.requestId, one.request.endpoint === '/api/multiplayer-test-state'
+        ? { session: { phase: 'running' } }
+        : { entries: [{ seq: 1, ts: 1, level: 'INFO', message: 'hi' }], totalDropped: 0, nextSince: 1 });
+    }
+    const response = JSON.parse(((await resultPromise).content[0] as { text: string }).text);
+    expect(response).toMatchObject({ originPeerReliable: true, peerAttribution: 'guaranteed_multiplayer' });
+    expect(response.entries).toEqual([expect.objectContaining({ message: 'hi', capturedBy: 'edit', peer: 'edit' })]);
+  });
+
   test('the MCP response preserves optional structured entry data', async () => {
     const bridge = new BridgeService();
     bridge.registerInstance({

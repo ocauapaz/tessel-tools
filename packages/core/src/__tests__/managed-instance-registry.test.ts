@@ -3,7 +3,6 @@ import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { setTimeout as waitForTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 describe('ManagedInstanceRegistry lock lifecycle', () => {
@@ -36,18 +35,12 @@ describe('ManagedInstanceRegistry lock lifecycle', () => {
       },
       stdio: 'ignore',
     });
-    const exited = once(child, 'exit').then(([code, signal]) => ({
-      kind: 'exit' as const,
-      code,
-      signal,
-    }));
+    const exited = once(child, 'exit');
 
     try {
-      const outcome = await Promise.race([
-        exited,
-        waitForTimeout(5000, { kind: 'timeout' as const }, { ref: false }),
-      ]);
-      expect(outcome).toEqual({ kind: 'exit', code: 0, signal: null });
+      // No limit in seconds, which a full PC would pass: a child that the retry keeps alive waits
+      // for the lock until its own limit, throws and ends with code 1.
+      expect(await exited).toEqual([0, null]);
     } finally {
       if (child.exitCode === null && child.signalCode === null) {
         child.kill();
@@ -55,5 +48,5 @@ describe('ManagedInstanceRegistry lock lifecycle', () => {
       }
       await fs.rm(registryDir, { recursive: true, force: true });
     }
-  }, 10_000);
+  });
 });

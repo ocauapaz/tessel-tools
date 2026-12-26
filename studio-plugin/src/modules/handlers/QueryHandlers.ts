@@ -4,101 +4,6 @@ import Utils from "../Utils";
 
 const { getInstancePath, getInstanceByPath, getInstanceReference, resolveInstance, readScriptSource } = Utils;
 
-interface TreeNode {
-	name: string;
-	className: string;
-	path?: string;
-	instanceRef?: string;
-	children: TreeNode[];
-	hasSource?: boolean;
-	scriptType?: string;
-	enabled?: boolean;
-}
-
-function getFileTree(requestData: Record<string, unknown>) {
-	const pathOf = Utils.scanPaths();
-	const path = (requestData.path as string) ?? "";
-	const startInstance = getInstanceByPath(path);
-
-	if (!startInstance) {
-		return { error: `Path not found: ${path}` };
-	}
-
-	function buildTree(instance: Instance, depth: number): TreeNode {
-		if (depth > 10) {
-			return { name: instance.Name, className: instance.ClassName, children: [] };
-		}
-
-		const node: TreeNode = {
-			name: instance.Name,
-			className: instance.ClassName,
-			path: pathOf(instance),
-			instanceRef: getInstanceReference(instance),
-			children: [],
-		};
-
-		if (instance.IsA("LuaSourceContainer")) {
-			node.hasSource = true;
-			node.scriptType = instance.ClassName;
-			if (instance.IsA("BaseScript")) {
-				node.enabled = instance.Enabled;
-			}
-		}
-
-		for (const child of instance.GetChildren()) {
-			node.children.push(buildTree(child, depth + 1));
-		}
-
-		return node;
-	}
-
-	return {
-		tree: buildTree(startInstance, 0),
-		timestamp: tick(),
-	};
-}
-
-function searchFiles(requestData: Record<string, unknown>) {
-	const pathOf = Utils.scanPaths();
-	const query = requestData.query as string;
-	const searchType = (requestData.searchType as string) ?? "name";
-
-	if (!query) return { error: "Query is required" };
-
-	const results: { name: string; className: string; path: string; hasSource: boolean; enabled?: boolean }[] = [];
-
-	const needle = query.lower();
-	function inspect(instance: Instance) {
-		let match = false;
-
-		if (searchType === "name") {
-			match = instance.Name.lower().find(needle)[0] !== undefined;
-		} else if (searchType === "type") {
-			match = instance.ClassName.lower().find(needle)[0] !== undefined;
-		} else if (searchType === "content" && instance.IsA("LuaSourceContainer")) {
-			match = readScriptSource(instance).lower().find(needle)[0] !== undefined;
-		}
-
-		if (match) {
-			const entry: { name: string; className: string; path: string; hasSource: boolean; enabled?: boolean } = {
-				name: instance.Name,
-				className: instance.ClassName,
-				path: pathOf(instance),
-				hasSource: instance.IsA("LuaSourceContainer"),
-			};
-			if (instance.IsA("BaseScript")) {
-				entry.enabled = instance.Enabled;
-			}
-			results.push(entry);
-		}
-	}
-
-	inspect(game);
-	for (const instance of game.GetDescendants()) inspect(instance);
-
-	return { results, query, searchType, count: results.size() };
-}
-
 function lookupPublishedName(placeId: number): string | undefined {
 	const marketplace = game.GetService("MarketplaceService");
 	const [ok, info] = pcall(() => marketplace.GetProductInfoAsync(placeId));
@@ -107,6 +12,11 @@ function lookupPublishedName(placeId: number): string | undefined {
 		return undefined;
 	}
 	return (info as { Name?: string } | undefined)?.Name;
+}
+
+/** Asks for the published name ahead of the first `getPlaceInfo`, which then answers without the web call. */
+function readPublishedName(): void {
+	publishedPlaceName(game.PlaceId, os.clock(), lookupPublishedName);
 }
 
 function getPlaceInfo(_requestData: Record<string, unknown>) {
@@ -140,17 +50,38 @@ function searchObjects(requestData: Record<string, unknown>) {
 	const results: { name: string; className: string; path: string; instanceRef: string }[] = [];
 
 	const needle = query.lower();
+	// The query is plain text first ("Rock (1)", "Item-1"), and a Lua pattern only where it is one: Luau reports a
+	// pattern that is not well formed ("100%") as late as the text that reaches its end.
+	let isPattern = needle.find("[%^%$%(%)%%%.%[%]%*%+%-%?]")[0] !== undefined;
+	function holdsQuery(text: string): boolean {
+		const lowered = text.lower();
+		if (lowered.find(needle, 1, true)[0] !== undefined) return true;
+		if (!isPattern) return false;
+		const [wellFormed, start] = pcall(() => lowered.find(needle)[0]);
+		if (!wellFormed) isPattern = false;
+		return wellFormed && start !== undefined;
+	}
+	// A place has far fewer names and classes than instances (Part, Handle, Frame): each is matched once.
+	const known = new Map<string, boolean>();
+	function matches(text: string): boolean {
+		let match = known.get(text);
+		if (match === undefined) {
+			match = holdsQuery(text);
+			known.set(text, match);
+		}
+		return match;
+	}
 	function inspect(instance: Instance) {
 		let match = false;
 
 		if (searchType === "name") {
-			match = instance.Name.lower().find(needle)[0] !== undefined;
+			match = matches(instance.Name);
 		} else if (searchType === "class") {
-			match = instance.ClassName.lower().find(needle)[0] !== undefined;
+			match = matches(instance.ClassName);
 		} else if (searchType === "property" && propertyName) {
 			const [success, value] = pcall(() => tostring((instance as unknown as Record<string, unknown>)[propertyName]));
 			if (success) {
-				match = (value as string).lower().find(needle)[0] !== undefined;
+				match = holdsQuery(value as string);
 			}
 		}
 
@@ -291,95 +222,6 @@ function getInstanceProperties(requestData: Record<string, unknown>) {
 	} else {
 		return { error: `Failed to get properties: ${result}` };
 	}
-}
-
-function searchByProperty(requestData: Record<string, unknown>) {
-	const pathOf = Utils.scanPaths();
-	const propertyName = requestData.propertyName as string;
-	const propertyValue = requestData.propertyValue as string;
-
-	if (!propertyName || !propertyValue) {
-		return { error: "Property name and value are required" };
-	}
-
-	const results: { name: string; className: string; path: string; instanceRef: string; propertyValue: string }[] = [];
-
-	const needle = propertyValue.lower();
-	function inspect(instance: Instance) {
-		const [success, value] = pcall(() => tostring((instance as unknown as Record<string, unknown>)[propertyName]));
-		if (success && (value as string).lower().find(needle)[0] !== undefined) {
-			results.push({
-				name: instance.Name,
-				className: instance.ClassName,
-				path: pathOf(instance),
-				instanceRef: getInstanceReference(instance),
-				propertyValue: value as string,
-			});
-		}
-	}
-
-	inspect(game);
-	for (const instance of game.GetDescendants()) inspect(instance);
-	return { propertyName, propertyValue, results, count: results.size() };
-}
-
-function getClassInfo(requestData: Record<string, unknown>) {
-	const className = requestData.className as string;
-	if (!className) return { error: "Class name is required" };
-
-	let [success, tempInstance] = pcall(() => new Instance(className as keyof CreatableInstances));
-	let isService = false;
-
-	if (!success) {
-		const [serviceSuccess, serviceInstance] = pcall(() =>
-			game.GetService(className as keyof Services),
-		);
-		if (serviceSuccess && serviceInstance) {
-			success = true;
-			tempInstance = serviceInstance as unknown as Instance;
-			isService = true;
-		}
-	}
-
-	if (!success) return { error: `Invalid class name: ${className}` };
-
-	const classInfo: {
-		className: string;
-		isService: boolean;
-		properties: string[];
-		methods: string[];
-		events: string[];
-	} = { className, isService, properties: [], methods: [], events: [] };
-
-	const commonProps = [
-		"Name", "ClassName", "Parent", "Size", "Position", "Rotation", "CFrame",
-		"Anchored", "CanCollide", "Transparency", "BrickColor", "Material", "Color",
-		"Text", "TextColor3", "BackgroundColor3", "Image", "ImageColor3", "Visible",
-		"Active", "ZIndex", "BorderSizePixel", "BackgroundTransparency",
-		"ImageTransparency", "TextTransparency", "Value", "Enabled", "Brightness",
-		"Range", "Shadows",
-	];
-
-	for (const prop of commonProps) {
-		const [propSuccess] = pcall(() => (tempInstance as unknown as Record<string, unknown>)[prop]);
-		if (propSuccess) classInfo.properties.push(prop);
-	}
-
-	const commonMethods = [
-		"Destroy", "Clone", "FindFirstChild", "FindFirstChildOfClass",
-		"GetChildren", "IsA", "IsAncestorOf", "IsDescendantOf", "WaitForChild",
-	];
-
-	for (const method of commonMethods) {
-		const [methodSuccess] = pcall(() => (tempInstance as unknown as Record<string, unknown>)[method]);
-		if (methodSuccess) classInfo.methods.push(method);
-	}
-
-	if (!isService) {
-		(tempInstance as Instance).Destroy();
-	}
-
-	return classInfo;
 }
 
 // get_project_structure stops expanding entries once its result would pass
@@ -782,7 +624,7 @@ function grepScripts(requestData: Record<string, unknown>) {
 	const maxResultsPerScript = (requestData.maxResultsPerScript as number) ?? 0;
 	const filesOnly = (requestData.filesOnly as boolean) ?? false;
 	const searchPath = (requestData.path as string) ?? "";
-	const classFilter = (requestData.classFilter as string | undefined)?.lower();
+	const classFilter = requestData.classFilter as string | undefined;
 
 	const startInstance = searchPath !== "" ? getInstanceByPath(searchPath) : game;
 	if (!startInstance) return { error: `Path not found: ${searchPath}` };
@@ -816,12 +658,7 @@ function grepScripts(requestData: Record<string, unknown>) {
 	function searchInstance(instance: Instance) {
 		if (hitLimit) return;
 
-		if (instance.IsA("LuaSourceContainer")) {
-			// Apply class filter
-			if (classFilter) {
-				if (!instance.ClassName.lower().find(classFilter)[0]) return;
-			}
-
+		if (instance.IsA("LuaSourceContainer") && (classFilter === undefined || instance.ClassName === classFilter)) {
 			scriptsSearched++;
 			const source = readScriptSource(instance);
 			// Reject literal misses before allocating a table and strings for every line.
@@ -924,13 +761,10 @@ function grepScripts(requestData: Record<string, unknown>) {
 }
 
 export = {
-    getFileTree,
-    searchFiles,
     getPlaceInfo,
+    readPublishedName,
     searchObjects,
     getInstanceProperties,
-    searchByProperty,
-    getClassInfo,
     getProjectStructure,
     grepScripts,
 };

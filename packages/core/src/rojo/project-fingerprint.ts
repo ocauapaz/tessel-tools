@@ -54,8 +54,8 @@ function pathsOf(node: unknown, into: string[]): void {
 class Unknown extends Error {}
 
 export async function projectFingerprint(projectFile: string): Promise<string | undefined> {
-  const lines: string[] = [];
-  const projects: string[] = [path.resolve(projectFile)];
+  // A set: a folder two paths map can be read by both at once, and the hash must not say so.
+  const lines = new Set<string>();
   const seenProjects = new Set<string>();
   const walked = new Set<string>();
   let entries = 0;
@@ -67,7 +67,7 @@ export async function projectFingerprint(projectFile: string): Promise<string | 
 
   const fileLine = async (file: string): Promise<void> => {
     const info = await fs.stat(file).catch(() => undefined);
-    lines.push(info === undefined ? `f ${file} gone` : `f ${file} ${info.mtimeMs} ${info.size}`);
+    lines.add(info === undefined ? `f ${file} gone` : `f ${file} ${info.mtimeMs} ${info.size}`);
   };
 
   /** The names in one folder; `deep` goes on into its folders. */
@@ -79,30 +79,30 @@ export async function projectFingerprint(projectFile: string): Promise<string | 
     try {
       listed = await fs.readdir(dir, { withFileTypes: true });
     } catch {
-      lines.push(`D ${dir} unreadable`);
+      lines.add(`D ${dir} unreadable`);
       return;
     }
-    lines.push(`D ${dir}`);
-    listed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    lines.add(`D ${dir}`);
     const folders: { path: string; link: boolean }[] = [];
-    const stats: Promise<void>[] = [];
+    const inner: string[] = [];
+    const reads: Promise<void>[] = [];
     for (const entry of listed) {
       count();
       const full = path.join(dir, entry.name);
       const link = entry.isSymbolicLink();
       const isFolder = link ? await fs.stat(full).then((info) => info.isDirectory(), () => false) : entry.isDirectory();
       if (isFolder) {
-        lines.push(`d ${full}`);
+        lines.add(`d ${full}`);
         folders.push({ path: full, link });
       } else if (recognized(entry.name)) {
-        if (PROJECT.test(entry.name)) projects.push(full);
-        if (SCRIPT.test(entry.name)) lines.push(`s ${full}`);
-        else stats.push(fileLine(full));
+        if (PROJECT.test(entry.name)) inner.push(full);
+        if (SCRIPT.test(entry.name)) lines.add(`s ${full}`);
+        else reads.push(fileLine(full));
       }
     }
-    await Promise.all(stats);
-    if (!deep) return;
-    await Promise.all(folders.map(async (folder) => {
+    // Started once nothing is left to await above: a project that cannot be read rejects, and Promise.all must be there to take it.
+    reads.push(...inner.map(readProject));
+    if (deep) reads.push(...folders.map(async (folder) => {
       if (folder.link) {
         // A link back up the tree would never end: a linked folder is walked by its real path once.
         const real = await fs.realpath(folder.path).catch(() => folder.path);
@@ -111,44 +111,44 @@ export async function projectFingerprint(projectFile: string): Promise<string | 
       }
       await walk(folder.path, true);
     }));
+    await Promise.all(reads);
+  };
+
+  /** One project file, and everything it maps, read side by side. */
+  const readProject = async (file: string): Promise<void> => {
+    if (seenProjects.has(file)) return;
+    seenProjects.add(file);
+    if (seenProjects.size > MAX_PROJECTS) throw new Unknown();
+    let project: unknown;
+    try {
+      project = JSON.parse(await fs.readFile(file, 'utf8'));
+    } catch {
+      throw new Unknown();
+    }
+    if (!project || typeof project !== 'object' || Array.isArray(project)) throw new Unknown();
+    if ((project as { syncRules?: unknown }).syncRules !== undefined) throw new Unknown();
+    const mapped: string[] = [];
+    pathsOf((project as { tree?: unknown }).tree, mapped);
+    await Promise.all([fileLine(file), ...mapped.map(async (written) => {
+      const target = path.resolve(path.dirname(file), written);
+      const info = await fs.stat(target).catch(() => undefined);
+      if (info === undefined) {
+        lines.add(`p ${target} gone`);
+      } else if (info.isDirectory()) {
+        await walk(target, true);
+      } else {
+        // One file: its folder holds the meta file that goes with it.
+        await Promise.all([PROJECT.test(target) ? readProject(target) : undefined, walk(path.dirname(target), false)]);
+      }
+    })]);
   };
 
   try {
-    while (projects.length > 0) {
-      const file = projects.shift() as string;
-      if (seenProjects.has(file)) continue;
-      seenProjects.add(file);
-      if (seenProjects.size > MAX_PROJECTS) return undefined;
-      let project: unknown;
-      try {
-        project = JSON.parse(await fs.readFile(file, 'utf8'));
-      } catch {
-        return undefined;
-      }
-      if (!project || typeof project !== 'object' || Array.isArray(project)) return undefined;
-      if ((project as { syncRules?: unknown }).syncRules !== undefined) return undefined;
-      await fileLine(file);
-      const mapped: string[] = [];
-      pathsOf((project as { tree?: unknown }).tree, mapped);
-      for (const written of mapped) {
-        const target = path.resolve(path.dirname(file), written);
-        const info = await fs.stat(target).catch(() => undefined);
-        if (info === undefined) {
-          lines.push(`p ${target} gone`);
-        } else if (info.isDirectory()) {
-          await walk(target, true);
-        } else {
-          // One file: its folder holds the meta file that goes with it.
-          if (PROJECT.test(target)) projects.push(target);
-          await walk(path.dirname(target), false);
-        }
-      }
-    }
+    await readProject(path.resolve(projectFile));
   } catch (error) {
     if (error instanceof Unknown) return undefined;
     throw error;
   }
   // The walk's order depends on which read finished first; the hash must not.
-  lines.sort();
-  return createHash('sha1').update(lines.join('\n')).digest('hex');
+  return createHash('sha1').update([...lines].sort().join('\n')).digest('hex');
 }

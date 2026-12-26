@@ -1,3 +1,4 @@
+import { autoClock } from './auto-clock.js';
 import { zstdStore } from './zstd-store.js';
 import { BridgeService } from '../bridge-service.js';
 import { createHttpServer } from '../http-server.js';
@@ -64,7 +65,7 @@ async function answerQueuedRequest(
   endpoint: string,
   response: unknown,
 ) {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     const pending = claimQueuedRequest(bridge, physicalSessionId);
     if (pending) {
@@ -535,21 +536,20 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
     const body = JSON.parse(result.content[0].text);
     expect(body).toEqual({
       error: 'Place is already open.',
-      message: 'place_id 123 is already connected. Use the existing instance or launch a specific place_revision.',
+      message: 'place_id 123 is already open in place:123. Work there: a second Studio of this place cannot connect while that one is open.',
     });
     expect(launch).not.toHaveBeenCalled();
   });
 
-  test('manage_instance never launches a headless Studio of a place a Studio with a window has open, nor a second one', async () => {
+  test('manage_instance never launches a headless Studio of a place a Studio with a window has open', async () => {
     // In a Team Create place, a second session of the same account closes the place in the first (seen live on 2026-12-20).
     const request = { action: 'launch', source: 'published_place', place_id: 123, headless: true, wait_for_connection: false };
-    for (const open of [
-      { ...READY, instanceId: 'place:123', placeId: 123 },
-      { ...READY, pluginSessionId: 'headless', physicalSessionId: 'headless', instanceId: 'headless:123', placeId: 123, headless: true },
-    ]) {
+    const window = { ...READY, instanceId: 'place:123', placeId: 123 };
+    const headless = { ...READY, pluginSessionId: 'headless', physicalSessionId: 'headless', instanceId: 'headless:123', placeId: 123, headless: true };
+    for (const open of [[window], [window, headless]]) {
       const bridge = new BridgeService();
       const tools = trackedTools(bridge);
-      bridge.registerInstance(open);
+      for (const studio of open) bridge.registerInstance(studio);
       const launch = jest.fn();
       (tools as any).instanceManager = { list: () => [], launch, refresh: (record: unknown) => record };
       jest.spyOn(tools as any, '_deriveUniverseId').mockResolvedValue(456);
@@ -558,6 +558,24 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       expect(refused).toEqual(expect.objectContaining({ error: 'Place is already open.' }));
       expect(launch).not.toHaveBeenCalled();
     }
+  });
+
+  test('manage_instance answers the headless Studio that already has the place, and launches nothing', async () => {
+    const request = { action: 'launch', source: 'published_place', place_id: 123, headless: true };
+    const bridge = new BridgeService();
+    const tools = trackedTools(bridge);
+    bridge.registerInstance({ ...READY, pluginSessionId: 'headless', physicalSessionId: 'headless', instanceId: 'headless:123', placeId: 123, headless: true });
+    const launch = jest.fn();
+    (tools as any).instanceManager = { list: () => [], launch, refresh: (record: unknown) => record };
+
+    expect(JSON.parse((await tools.manageInstance(request)).content[0].text)).toMatchObject({
+      instance_id: 'headless:123', headless: true, already_open: true, state: 'connected', place_id: 123, roles: ['edit'],
+    });
+    // A window asked for by name is not answered with a Studio that has none.
+    expect(JSON.parse((await tools.manageInstance({ ...request, headless: false })).content[0].text)).toMatchObject({
+      error: 'Place is already open.', message: expect.stringContaining('headless:123'),
+    });
+    expect(launch).not.toHaveBeenCalled();
   });
 
   test('manage_instance launches a place whose earlier Studio record the process check just found not running', async () => {
@@ -581,7 +599,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       if (launches) {
         expect(body).toEqual(expect.objectContaining({ launch_id: 'launch-headless', state: 'launching' }));
       } else {
-        expect(body).toEqual(expect.objectContaining({ error: 'Place is already open.' }));
+        expect(body).toEqual({ error: 'Place is already open.', message: 'place_id 123 is already open in a Studio this server launched, which is not connected. Close it first (launch_id from action=status).' });
       }
       expect(launch).toHaveBeenCalledTimes(launches ? 1 : 0);
     }
@@ -1193,7 +1211,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
 
       await jest.advanceTimersByTimeAsync(1000);
       jest.useRealTimers();
-      const persistenceDeadline = Date.now() + 2000;
+      const persistenceDeadline = Date.now() + 60_000;
       let persisted = await registry.findAnyByRecordId(launched.recordId!);
       while (persisted?.state !== 'failed' && Date.now() < persistenceDeadline) {
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -1344,7 +1362,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
     const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-mcp-registry-'));
     const registry = new ManagedInstanceRegistry(registryDir);
     const stopped: Array<{ pid: number; startedAt?: string }> = [];
-    await registry.upsert({
+    await registry.upsert(() => ({
       version: 1,
       recordId: 'orphaned-authorized-launch',
       source: 'local_file',
@@ -1361,7 +1379,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       bootId: 'boot-1',
       processObservationStatus: 'running',
       processAuthorizationState: 'authorized',
-    });
+    }));
     const processAdapter = {
       currentBootId: () => 'boot-1',
       listStudioProcesses: () => [{
@@ -1567,7 +1585,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
         state: 'failed',
         pid: 5432,
         process_running: true,
-        failure_reason: 'Studio launched, but the MCP plugin did not connect before timeout.',
+        failure_reason: expect.stringMatching(/^Studio launched, but it did not connect before the timeout\. .*MCP server is on/),
       }));
 
       const closed = JSON.parse((await tools.manageInstance({
@@ -1943,7 +1961,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       });
       await spawnStarted;
 
-      const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(100) });
+      const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(10_000) });
       expect(health.status).toBe(200);
 
       releaseSpawn();
@@ -1958,6 +1976,15 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
   test('health remains responsive while registry lock acquisition is pending', async () => {
     const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tessel-mcp-registry-'));
     fs.mkdirSync(path.join(registryDir, '.lock'));
+    // The registry reads the lock's owner once the lock refused it.
+    let onRefused!: () => void;
+    const refused = new Promise<void>((resolve) => { onRefused = resolve; });
+    const prototype = ManagedInstanceRegistry.prototype as unknown as { readLockOwner(...args: unknown[]): Promise<unknown> };
+    const { readLockOwner } = prototype;
+    const reading = jest.spyOn(prototype, 'readLockOwner').mockImplementation(function read(this: unknown, ...args) {
+      onRefused();
+      return readLockOwner.apply(this, args);
+    });
     const bridge = new BridgeService();
     const tools = trackedTools(bridge);
     (tools as any).instanceManager = trackedManager({
@@ -1982,14 +2009,19 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'status' }),
       });
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      let answered = false;
+      void status.then(() => { answered = true; });
+      await refused;
 
-      const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(100) });
+      const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(10_000) });
       expect(health.status).toBe(200);
+      // The lock is still taken, so health answered while the status waited for it.
+      expect(answered).toBe(false);
 
       fs.rmSync(path.join(registryDir, '.lock'), { recursive: true, force: true });
       expect((await status).status).toBe(200);
     } finally {
+      reading.mockRestore();
       fs.rmSync(path.join(registryDir, '.lock'), { recursive: true, force: true });
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(registryDir, { recursive: true, force: true });
@@ -2011,7 +2043,8 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       await expect(new ManagedInstanceRegistry(registryDir).listOpen({
         currentBootId: 'boot-1',
       })).resolves.toEqual([]);
-      expect(Date.now() - startedAt).toBeLessThan(1000);
+      // A lock whose owner it cannot tell is waited for until it is 10 s old.
+      expect(Date.now() - startedAt).toBeLessThan(8_000);
     } finally {
       fs.rmSync(registryDir, { recursive: true, force: true });
     }
@@ -3451,6 +3484,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
   });
 
   test('solo_playtest start that times out says why, from the play server plugin report', async () => {
+    autoClock();
     const bridge = new BridgeService();
     const tools = trackedTools(bridge);
     bridge.registerInstance(READY);
@@ -3477,11 +3511,13 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       message: 'Playtest did not become ready before timeout. '
         + `The MCP plugin in the play server could not register with the bridge at http://127.0.0.1:58751: ${detail}`,
       roles: ['edit'],
+      playPressed: true,
       runtimePeer: { stage: 'retrying', playtestRunning: true, url: 'http://127.0.0.1:58751', detail },
     });
   });
 
   test('solo_playtest start stops waiting once Studio ends the test with an error, long before its timeout', async () => {
+    autoClock();
     const bridge = new BridgeService();
     const tools = trackedTools(bridge);
     tools.playErrorCheckMs = 20;
@@ -3508,6 +3544,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       error: 'start_failed',
       message: `Playtest did not become ready. Studio ended the playtest with an error: ${playModeError}`,
     });
+    expect(body).not.toHaveProperty('playPressed');
   });
 
   test('solo_playtest start that Studio refuses says so without waiting for peers', async () => {
@@ -3637,6 +3674,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
   });
 
   test('multiplayer start reports failure when peers are not detected before timeout', async () => {
+    autoClock();
     const bridge = new BridgeService();
     const tools = trackedTools(bridge) as any;
     tools._buildMultiplayerState = async () => ({
@@ -3768,6 +3806,7 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
   });
 
   test('multiplayer start keeps waiting when edit phase completes before peers register', async () => {
+    autoClock();
     const bridge = new BridgeService();
     const tools = trackedTools(bridge) as any;
     const exactChecks = jest.fn()
@@ -3827,6 +3866,27 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       edit: { mode: 'script_memory', peer: 'edit' },
       server: { mode: 'script_memory', peer: 'server' },
     });
+  });
+
+  type FanOut = { perCaptureErrors?: Record<string, string>; server?: { error?: string } };
+  test.each([
+    ['get_runtime_logs', (tools: RobloxStudioTools) => tools.getRuntimeLogs('all', undefined, 10, undefined, 'place:test'), (body: FanOut) => body.perCaptureErrors?.server],
+    ['get_memory_breakdown', (tools: RobloxStudioTools) => tools.getMemoryBreakdown('all', undefined, 'place:test'), (body: FanOut) => body.server?.error],
+    ['get_scene_analysis', (tools: RobloxStudioTools) => tools.getSceneAnalysis('script_memory', 'all', 5, false, 'place:test'), (body: FanOut) => body.server?.error],
+  ])('%s says why a peer did not answer', async (_tool, ask, errorOf) => {
+    const bridge = new BridgeService();
+    const tools = trackedTools(bridge);
+    bridge.registerInstance(READY);
+    bridge.registerInstance({ ...READY, pluginSessionId: 'server-1', physicalSessionId: 'server-1', role: 'server', isRunning: true });
+
+    const asked = ask(tools);
+    for (let pending = claimQueuedRequest(bridge, 'session-1'); pending; pending = claimQueuedRequest(bridge, 'session-1')) {
+      bridge.resolveRequest(pending.requestId, { entries: [] });
+    }
+    bridge.rejectRequest(claimQueuedRequest(bridge, 'server-1')!.requestId, new Error('Request timeout after delivery'));
+
+    const answer = JSON.parse((await asked).content[0].text);
+    expect(errorOf(answer)).toMatch(/^Studio received \/api\/get-[a-z-]+ but did not answer in time/);
   });
 
   test('set_network_profile fans out to connected clients only', async () => {

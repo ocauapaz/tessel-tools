@@ -1,5 +1,5 @@
 import { describe, expect, test } from '@jest/globals';
-import { RojoError, loadSourcemap, rojoVersion, validateSourcemap, type RojoRunner } from '../rojo/sourcemap.js';
+import { RojoError, loadSourcemap, rojoVersion, scriptsOnly, validateSourcemap, type RojoRunner } from '../rojo/sourcemap.js';
 
 const tree = { name: 'Game', className: 'DataModel', children: [
   { name: 'ServerScriptService', className: 'ServerScriptService', children: [
@@ -28,6 +28,22 @@ describe('rojo sourcemap', () => {
     const run: RojoRunner = async (args: string[], cwd: string) => { seen.push({ args, cwd }); return JSON.stringify(tree); };
     await expect(loadSourcemap('/games/My Game/default.project.json', run)).resolves.toEqual(tree);
     expect(seen).toEqual([{ args: ['sourcemap', 'default.project.json'], cwd: '/games/My Game' }]);
+  });
+  test('the whole map without what is no script and holds none is the map of the scripts', () => {
+    const whole = { name: 'Game', className: 'DataModel', filePaths: ['default.project.json'], children: [
+      { name: 'Workspace', className: 'Workspace', children: [{ name: 'Door', className: 'Model', filePaths: ['src/Door.rbxm'], children: [{ name: 'Leaf', className: 'Part' }] }] },
+      { name: 'ServerScriptService', className: 'ServerScriptService', children: [
+        { name: 'Main', className: 'Script', filePaths: ['src/server/Main.server.luau'], children: [{ name: 'Data', className: 'StringValue' }] },
+        { name: 'Tools', className: 'Folder', children: [{ name: 'Fire', className: 'LocalScript', filePaths: ['src/server/Tools/Fire.client.luau'] }] },
+        { name: 'Empty', className: 'Folder' },
+      ] },
+    ] };
+    expect(scriptsOnly(whole)).toEqual({ name: 'Game', className: 'DataModel', filePaths: ['default.project.json'], children: [
+      { name: 'ServerScriptService', className: 'ServerScriptService', children: [
+        { name: 'Main', className: 'Script', filePaths: ['src/server/Main.server.luau'] },
+        { name: 'Tools', className: 'Folder', children: [{ name: 'Fire', className: 'LocalScript', filePaths: ['src/server/Tools/Fire.client.luau'] }] },
+      ] },
+    ] });
   });
   test('rejects a tree that is not a sourcemap', () => {
     expect(() => validateSourcemap({ name: 'x' })).toThrow(RojoError);

@@ -1,6 +1,7 @@
 export { RobloxStudioMCPServer } from './server.js';
 export type { ServerConfig, ExtraTools } from './server.js';
 export { createCodeTools } from './code-tools/tools.js';
+export { bundledSearchProgram } from './code-tools/search-program.js';
 export type { CodeTools, CodeToolsOptions } from './code-tools/tools.js';
 export { createHttpServer } from './http-server.js';
 export { BridgeService } from './bridge-service.js';

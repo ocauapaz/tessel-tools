@@ -21,9 +21,12 @@ export function findGit(env: NodeJS.ProcessEnv, found: (file: string) => boolean
 
 let known: { path: string | undefined; file: string | null } | undefined;
 
-/** `findGit` of this process, looked up again when PATH changes. */
-export function windowsGit(): string | null {
-  const searched = process.env.PATH;
-  if (known === undefined || known.path !== searched) known = { path: searched, file: findGit(process.env) };
+/** `findGit`, looked up again when PATH changes. */
+export function windowsGit(env: NodeJS.ProcessEnv = process.env): string | null {
+  const searched = env.PATH ?? env.Path;
+  if (known === undefined || known.path !== searched) known = { path: searched, file: findGit(env) };
   return known.file;
 }
+
+/** The program that runs a git of Tessel's own, on any system. */
+export const gitProgram = (): string => (process.platform === 'win32' ? windowsGit() : null) ?? 'git';

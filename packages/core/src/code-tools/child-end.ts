@@ -9,6 +9,8 @@ export const PIPE_QUIET_MS = 250;
 export type ChildEnd = "closed" | "pipes-held";
 
 export type ChildEndWatch = Readonly<{
+  /** Call before a kill: the quiet limit no longer counts, since pipes close late, not never, when a whole tree is killed. */
+  stopping(): void;
   /** Call after a kill: the end comes at the latest one grace later, even when the kill missed the child. */
   killed(): void;
 }>;
@@ -32,6 +34,7 @@ export function watchChildEnd(
   let grace: NodeJS.Timeout | undefined;
   let quiet: NodeJS.Timeout | undefined;
   let heard = 0;
+  let stopped = false;
   const end = (code: number | null, how: ChildEnd): void => {
     if (ended) return;
     ended = true;
@@ -62,12 +65,12 @@ export function watchChildEnd(
   const startGrace = (): void => {
     if (ended || grace !== undefined) return;
     grace = setTimeout(() => end(exitCode, "pipes-held"), graceMs);
-    if (quietMs !== undefined) listen(quietMs);
+    if (quietMs !== undefined && !stopped) listen(quietMs);
   };
   child.on("exit", (code) => {
     exitCode = code;
     startGrace();
   });
   child.on("close", (code) => end(code, "closed"));
-  return { killed: startGrace };
+  return { killed: startGrace, stopping: () => { stopped = true; } };
 }

@@ -52,8 +52,22 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 /** The longest wait a tool may ask for, which a proxy forwards to the primary. */
 export const MAX_REQUEST_TIMEOUT_MS = 300_000;
 
-function timeoutError(request: { claimOwner?: string }): Error {
-  return new Error(request.claimOwner === undefined ? REQUEST_TIMEOUT : REQUEST_TIMEOUT_AFTER_DELIVERY);
+function timeoutError(request: { delivered?: true }): Error {
+  return new Error(request.delivered === true ? REQUEST_TIMEOUT_AFTER_DELIVERY : REQUEST_TIMEOUT);
+}
+
+/** The Studios a call may name, for the message itself: a client that shows only an error's text never sees its data. */
+export function connectedNow(instances: ReadonlyArray<Pick<PluginInstance, 'instanceId'>>): string {
+  const ids = [...new Set(instances.map((instance) => instance.instanceId))];
+  return ids.length === 0 ? 'No Studio is connected.' : `Connected now: ${ids.join(', ')}.`;
+}
+
+/** Why a request ended when its target left: a change Studio had already received may be applied, so it is not safe to repeat. */
+function disconnectedError(request: PendingRequest): Error {
+  const target = `Target (${request.targetInstanceId}, ${request.targetRole}) disconnected`;
+  return new Error(request.delivered === true
+    ? `${target} after it received ${request.endpoint}, so it may already have been applied. Read the target back before repeating a change.`
+    : `${target} before it received ${request.endpoint}, so nothing was done.`);
 }
 
 interface PendingRequest {
@@ -64,6 +78,8 @@ interface PendingRequest {
   targetRole: string;
   timestamp: number;
   claimOwner?: string;
+  /** Set once a Studio session took it, and kept when that claim is released. */
+  delivered?: true;
   resolve: (value: any) => void;
   reject: (error: any) => void;
   timeoutId: ReturnType<typeof setTimeout>;
@@ -539,7 +555,7 @@ export class BridgeService implements StudioTransportQueue {
       if (!stillHasHandler) {
         clearTimeout(req.timeoutId);
         this.pendingRequests.delete(id);
-        req.reject(new Error(`Target (${req.targetInstanceId}, ${req.targetRole}) disconnected`));
+        req.reject(disconnectedError(req));
       }
     }
     this.notifyInstancesChanged();
@@ -598,15 +614,16 @@ export class BridgeService implements StudioTransportQueue {
     return entry.expiresAt > Date.now() ? entry.base64 : undefined;
   }
 
-  updateInstanceActivity(pluginSessionId: string) {
+  updateInstanceActivity(pluginSessionId: string): boolean {
     const instance = this.instances.get(pluginSessionId);
-    if (!instance) return;
+    if (!instance) return false;
     const now = Date.now();
     for (const candidate of this.instances.values()) {
       if (candidate.physicalSessionId === instance.physicalSessionId) {
         candidate.lastActivity = now;
       }
     }
+    return true;
   }
 
   updateInstanceMetadata(pluginSessionId: string, metadata: Partial<Pick<PluginInstance, 'placeId' | 'placeName' | 'dataModelName' | 'isRunning'>>) {
@@ -701,7 +718,7 @@ export class BridgeService implements StudioTransportQueue {
           ok: false,
           error: {
             code: 'unrecognized_instance_id',
-            message: `instance_id "${instance_id}" is not connected. Pass one from data.instances.`,
+            message: `instance_id "${instance_id}" is not connected. ${connectedNow(instances)}`,
             data: errorData,
           },
         };
@@ -767,7 +784,7 @@ export class BridgeService implements StudioTransportQueue {
         ok: false,
         error: {
           code: 'unrecognized_instance_id',
-          message: 'No Studio plugin is connected.',
+          message: connectedNow(instances),
           data: errorData,
         },
       };
@@ -775,8 +792,8 @@ export class BridgeService implements StudioTransportQueue {
     if (distinctInstanceIds.size > 1) {
       const errorCode: RoutingErrorCode = role ? 'ambiguous_target' : 'multiple_instances_connected';
       const msg = role
-        ? `target=${role} is ambiguous because multiple Studio places are connected. Pass instance_id to choose a place.`
-        : 'Multiple Studio places are connected. Pass instance_id to disambiguate.';
+        ? `target=${role} is ambiguous because multiple Studio places are connected. Pass instance_id to choose a place. ${connectedNow(instances)}`
+        : `Multiple Studio places are connected. Pass instance_id to disambiguate. ${connectedNow(instances)}`;
       return { ok: false, error: { code: errorCode, message: msg, data: errorData } };
     }
 
@@ -884,6 +901,7 @@ export class BridgeService implements StudioTransportQueue {
     }
     if (!oldestRequest) return null;
     oldestRequest.claimOwner = claimOwner;
+    oldestRequest.delivered = true;
     return {
       requestId: oldestRequest.id,
       logicalSessionId,

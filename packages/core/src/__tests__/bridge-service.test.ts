@@ -80,6 +80,22 @@ describe('BridgeService', () => {
       await takenResult;
     });
 
+    test('a disconnect says whether Studio had already taken the request', async () => {
+      register(bridge, { pluginSessionId: 'edit', instanceId: 'place:1', role: 'edit' });
+      const taken = bridge.sendRequest('/api/build-instances', {}, 'place:1', 'edit');
+      const queued = bridge.sendRequest('/api/delete-script-lines', {}, 'place:1', 'edit');
+      const ended = Promise.allSettled([taken, queued]);
+      expect(bridge.claimNextRequestForPhysical('edit', 'native:edit')).toMatchObject({ endpoint: '/api/build-instances' });
+
+      // As the transport drops a DataModel that went.
+      bridge.releaseDeliveryClaims('native:edit');
+      bridge.unregisterInstance('edit');
+
+      await ended;
+      await expect(taken).rejects.toThrow('Target (place:1, edit) disconnected after it received /api/build-instances, so it may already have been applied. Read the target back before repeating a change.');
+      await expect(queued).rejects.toThrow('Target (place:1, edit) disconnected before it received /api/delete-script-lines, so nothing was done.');
+    });
+
     test('reports unknown for a request ID that was never issued', () => {
       expect(bridge.resolveRequest('never-issued', { ok: true })).toBe('unknown');
       expect(bridge.rejectRequest('never-issued', 'failed')).toBe('unknown');
@@ -555,6 +571,22 @@ describe('BridgeService', () => {
       if (r.mode !== 'single') return;
       expect(r.targetInstanceId).toBe('place:2');
       expect(r.targetRole).toBe('edit');
+    });
+
+    test('a routing error names the connected Studios in its message', () => {
+      const messageOf = (input: Parameters<BridgeService['resolveTarget']>[0]) => {
+        const result = bridge.resolveTarget(input);
+        return result.ok ? undefined : result.error.message;
+      };
+      expect(messageOf({ instance_id: 'place:9' })).toBe('instance_id "place:9" is not connected. No Studio is connected.');
+      expect(messageOf({})).toBe('No Studio is connected.');
+
+      register(bridge, { pluginSessionId: 'a', instanceId: 'place:1', role: 'edit' });
+      register(bridge, { pluginSessionId: 'b', instanceId: 'place:1', role: 'server' });
+      register(bridge, { pluginSessionId: 'c', instanceId: 'headless:2', role: 'edit' });
+      expect(messageOf({ instance_id: 'place:9' })).toBe('instance_id "place:9" is not connected. Connected now: place:1, headless:2.');
+      expect(messageOf({})).toMatch(/Pass instance_id to disambiguate\. Connected now: place:1, headless:2\.$/);
+      expect(messageOf({ target: 'edit' })).toMatch(/Pass instance_id to choose a place\. Connected now: place:1, headless:2\.$/);
     });
 
     test('unknown instance_id errors unrecognized_instance_id with full list', () => {

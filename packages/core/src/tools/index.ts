@@ -1,7 +1,7 @@
 import { StudioHttpClient } from './studio-client.js';
 import { readModelArchive } from './rbx-archive.js';
 import { zstdDecompress } from '../zstd.js';
-import { BridgeService, MAX_REQUEST_TIMEOUT_MS, RoutingFailure, type PublicPluginInstance } from '../bridge-service.js';
+import { BridgeService, connectedNow, MAX_REQUEST_TIMEOUT_MS, RoutingFailure, type PublicPluginInstance } from '../bridge-service.js';
 import {
   OpenCloudClient,
   OpenCloudHttpError,
@@ -16,6 +16,7 @@ import { createTtlCache } from '../ttl-cache.js';
 import { RobloxCookieClient } from '../roblox-cookie-client.js';
 import {
   isHeadlessLaunch,
+  LAUNCH_NOT_CONNECTED,
   parseStudioWorkingDirectory,
   StudioInstanceManager,
   type ManagedStudioCloseResult,
@@ -1203,6 +1204,8 @@ export class RobloxStudioTools {
   private managedConnectionAssociations: Promise<void> = Promise.resolve();
   /** Settles once the last Studio launched has connected or failed: see `_oneLaunchAtATime`. */
   private studioStarting: Promise<void> = Promise.resolve();
+  /** Whether a Studio this server launches is still on its way to its first session. */
+  studioLaunching = false;
 
   /** `--rojo-project`/TESSEL_ROJO_PROJECT: links the resolved place to this project lazily, on first use. */
   private readonly localRojoScope: RojoClientScope;
@@ -1581,7 +1584,7 @@ export class RobloxStudioTools {
       if (!instances.some((i) => i.instanceId === resolvedInstanceId)) {
         throw new RoutingFailure({
           code: 'unrecognized_instance_id',
-          message: `instance_id "${instance_id}" is not connected. Pass one from data.instances.`,
+          message: `instance_id "${instance_id}" is not connected. ${connectedNow(instances)}`,
           data: errorData,
         });
       }
@@ -1592,14 +1595,14 @@ export class RobloxStudioTools {
     if (distinct.length === 0) {
       throw new RoutingFailure({
         code: 'unrecognized_instance_id',
-        message: 'No Studio plugin is connected.',
+        message: connectedNow(instances),
         data: errorData,
       });
     }
     if (distinct.length > 1) {
       throw new RoutingFailure({
         code: 'multiple_instances_connected',
-        message: 'Multiple Studio places are connected. Pass instance_id to disambiguate.',
+        message: `Multiple Studio places are connected. Pass instance_id to disambiguate. ${connectedNow(instances)}`,
         data: errorData,
       });
     }
@@ -2009,31 +2012,6 @@ export class RobloxStudioTools {
   }
 
 
-  async getFileTree(path: string = '', instance_id?: string) {
-    const response = await this._callSingle('/api/file-tree', { path }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
-  }
-
-  async searchFiles(query: string, searchType: string = 'name', instance_id?: string) {
-    const response = await this._callSingle('/api/search-files', { query, searchType }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
-  }
-
-
   async getPlaceInfo(instance_id?: string) {
     const response = await this._callSingle('/api/place-info', {}, undefined, instance_id);
     return {
@@ -2078,40 +2056,6 @@ export class RobloxStudioTools {
     };
   }
 
-  async searchByProperty(propertyName: string, propertyValue: string, instance_id?: string) {
-    if (!propertyName || !propertyValue) {
-      throw new Error('Property name and value are required for search_by_property');
-    }
-    const response = await this._callSingle('/api/search-by-property', {
-      propertyName,
-      propertyValue
-    }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
-  }
-
-  async getClassInfo(className: string, instance_id?: string) {
-    if (!className) {
-      throw new Error('Class name is required for get_class_info');
-    }
-    const response = await this._callSingle('/api/class-info', { className }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
-  }
-
-
   async getProjectStructure(path?: string, maxDepth?: number, scriptsOnly?: boolean, instance_id?: string, instanceRef?: string, properties?: boolean, target?: string) {
     if (properties === true && instanceRef === undefined && (path === undefined || path === '' || path === 'game')) {
       throw new Error('properties reads one subtree: pass its path, such as game.StarterGui.Shop.');
@@ -2134,6 +2078,11 @@ export class RobloxStudioTools {
   }
 
   async setProperties(instancePath: string, properties: Record<string, any>, instance_id?: string, instanceRef?: string) {
+    // Studio decodes a JSON null as no key at all, so it would answer for the other properties and never name this one.
+    const nulls = Object.entries(properties ?? {}).filter(([, value]) => value === null).map(([name]) => name);
+    if (nulls.length > 0) {
+      throw new Error(`set_properties cannot set ${nulls.join(', ')} to null, so nothing was changed: to clear a property, use execute_luau.`);
+    }
     const delegated = this.rojoPrimaryClient?.invoke('set_properties', { instancePath, properties, instance_id, instanceRef });
     if (delegated) return delegated;
     if (!instancePath || !properties) {
@@ -2152,14 +2101,19 @@ export class RobloxStudioTools {
     const link = this._rojoDefaultPending ? await this._ensureRojoLink(instance_id) : this._rojoLinkFor(instance_id);
     if (!link) return this._callSingle('/api/set-properties', payload, undefined, instance_id);
     if ('error' in link) return link;
+    // The project holds an instance's name and place, never its other properties: a write with neither is Studio's alone.
+    const properties = payload.properties;
+    const structural = typeof properties === 'object' && properties !== null && ('Name' in properties || 'Parent' in properties);
+    if (!structural) return this._callSingle('/api/set-properties', payload, undefined, instance_id);
     const expectedOwner = link.studioOwner ? { ...link.studioOwner } : undefined;
+    const print = this.rojo.startPrint(link);
     const plan = await this._callSingle('/api/set-properties', { ...payload, planOnly: true }, undefined, instance_id);
     if (!plan || plan.planned !== true) return plan;
     this._assertCallOwner(expectedOwner, instance_id);
-    // Only a rename or a move can change what the project holds.
+    // A name or parent it already has is no rename or move, and only those change what the project holds.
     if (plan.name === undefined && plan.parent === undefined) return this._callSingle('/api/set-properties', payload, undefined, instance_id);
     const live: PlannedLive = { ...(plan as unknown as PlannedLive), op: 'set' };
-    const outcome = await this._planAndSave(link, [], [live], instance_id, () => this._callSingle('/api/set-properties', payload, undefined, instance_id));
+    const outcome = await this._planAndSave(link, [], [live], instance_id, print, () => this._callSingle('/api/set-properties', payload, undefined, instance_id));
     if (outcome.kind !== 'saved') return outcome.result;
     const moved = outcome.change.checks.find((check) => check.present);
     return {
@@ -2184,6 +2138,7 @@ export class RobloxStudioTools {
     tops: PlannedTop[],
     lives: PlannedLive[],
     instance_id: string | undefined,
+    print: Promise<string | undefined>,
     applyInStudio: () => Promise<Record<string, unknown>>,
     replan?: () => Promise<{ tops: PlannedTop[]; lives: PlannedLive[] } | Record<string, unknown>>,
   ): Promise<
@@ -2193,7 +2148,7 @@ export class RobloxStudioTools {
     const expectedOwner = link.studioOwner ? { ...link.studioOwner } : undefined;
     let disposition: Disposition;
     try {
-      disposition = await this.rojo.planStructure(link, tops, lives);
+      disposition = await this.rojo.planStructure(link, tops, lives, print);
       if (disposition.kind === 'files' && disposition.needsSerialize && replan) {
         // The plan is made again with its new models serialized, now that they are known to go to files.
         const again = await replan();
@@ -2374,6 +2329,7 @@ export class RobloxStudioTools {
       const unknownLive = !Array.isArray(plan.live) && Number(plan.liveChanges) > 0;
       return { ok: true as const, plan, tops: Array.isArray(plan.added) ? plan.added as PlannedTop[] : [], lives, unknownLive };
     };
+    const print = this.rojo.startPrint(link);
     const first = await describe(false);
     if (!first.ok) return first.plan;
     const { plan } = first;
@@ -2382,7 +2338,7 @@ export class RobloxStudioTools {
     const applyInStudio = () => this._callSingle('/api/build-instances', payload, undefined, instance_id);
     // Live changes an older plugin did not describe count as Studio-only, so they are never mixed into a save.
     const lives: PlannedLive[] = first.unknownLive ? [...first.lives, UNDESCRIBED_LIVE] : first.lives;
-    const outcome = await this._planAndSave(link, first.tops, lives, instance_id, applyInStudio, async () => {
+    const outcome = await this._planAndSave(link, first.tops, lives, instance_id, print, applyInStudio, async () => {
       const again = await describe(true);
       return again.ok ? { tops: again.tops, lives: again.unknownLive ? [...again.lives, UNDESCRIBED_LIVE] : again.lives } : again.plan;
     });
@@ -3268,6 +3224,7 @@ export class RobloxStudioTools {
     if ('error' in link) return link;
     const expectedOwner = link.studioOwner ? { ...link.studioOwner } : undefined;
 
+    const print = this.rojo.startPrint(link);
     const plan = await this._callSingle(endpoint, { ...payload, planOnly: true }, undefined, instance_id);
     if (!plan || plan.planned !== true) return plan;
 
@@ -3275,7 +3232,7 @@ export class RobloxStudioTools {
     let owner: Ownership;
     try {
       owner = segments
-        ? await this.rojo.resolve(link, segments, plan.className, plan.uniquePath !== false, { fresh: true })
+        ? await this.rojo.resolve(link, segments, plan.className, plan.uniquePath !== false, { fresh: true, print })
         : { persistence: 'unsupported', reason: `${plan.instancePath} could not be matched to the project` };
     } catch (error) {
       if (error instanceof RojoError) return { error: rojoNothingChanged(error.message), errorCode: error.code };
@@ -4156,13 +4113,11 @@ export class RobloxStudioTools {
     if (!resolved.ok) throw new RoutingFailure(resolved.error);
 
     if (resolved.mode === 'single') {
-      const originPeerReliable = await this._isMultiplayerTestRunning(resolved.targetInstanceId);
-      const response = (await this.client.request(
-        '/api/get-runtime-logs',
-        data,
-        resolved.targetInstanceId,
-        resolved.targetRole,
-      )) as { capturedBy?: string; peer?: string; entries?: Array<{ capturedBy?: string; peer?: string }> } & Record<string, unknown>;
+      const [originPeerReliable, answer] = await Promise.all([
+        this._isMultiplayerTestRunning(resolved.targetInstanceId),
+        this.client.request('/api/get-runtime-logs', data, resolved.targetInstanceId, resolved.targetRole),
+      ]);
+      const response = answer as { capturedBy?: string; peer?: string; entries?: Array<{ capturedBy?: string; peer?: string }> } & Record<string, unknown>;
       // The plugin-side handler can only report generic "client" because the
       // client DM doesn't know its server-assigned client-N role. Normalize to
       // the resolved capture buffer, but do not claim script-origin peer unless
@@ -4202,29 +4157,32 @@ export class RobloxStudioTools {
       capturedBy?: string;
       peer?: string;
     };
-    const originPeerReliable = targets.length > 0
-      ? await this._isMultiplayerTestRunning(targets[0].targetInstanceId)
-      : false;
-
-    const responses = await Promise.allSettled(
-      targets.map(async (t) => {
-        const r = (await this.client.request(
-          '/api/get-runtime-logs',
-          data,
-          t.targetInstanceId,
-          t.targetRole,
-        )) as PeerResponse;
-        return { ...r, capturedBy: t.targetRole };
-      }),
-    );
+    const [originPeerReliable, responses] = await Promise.all([
+      targets.length > 0 ? this._isMultiplayerTestRunning(targets[0].targetInstanceId) : false,
+      Promise.allSettled(
+        targets.map(async (t) => {
+          const r = (await this.client.request(
+            '/api/get-runtime-logs',
+            data,
+            t.targetInstanceId,
+            t.targetRole,
+          )) as PeerResponse;
+          return { ...r, capturedBy: t.targetRole };
+        }),
+      ),
+    ]);
 
     const merged: Entry[] = [];
     const perCaptureNextSince: Record<string, number> = {};
     const perCaptureErrors: Record<string, string> = {};
     let totalDropped = 0;
 
-    for (const r of responses) {
-      if (r.status !== 'fulfilled') continue;
+    for (const [index, r] of responses.entries()) {
+      // A peer that hung or left is named: left out, it reads as a peer that printed nothing.
+      if (r.status !== 'fulfilled') {
+        perCaptureErrors[targets[index].targetRole] = errorMessage(r.reason);
+        continue;
+      }
       const v = r.value;
       const capturedBy = v.capturedBy ?? 'unknown';
       if (v.error) {
@@ -4515,6 +4473,28 @@ export class RobloxStudioTools {
     );
   }
 
+  /**
+   * The answer of a launch of a published place that a headless Studio already has: that Studio, by its exact
+   * `headless:<PlaceId>` and the bridge's headless mark. Undefined when none is connected, and while a Studio with a
+   * window has the place too, where its work belongs.
+   */
+  private _openHeadlessOf(placeId: number): Record<string, unknown> | undefined {
+    const here = this.bridge.getPublicInstances().filter((instance) => instance.placeId === placeId || instance.instanceId === `place:${placeId}`);
+    const instanceId = `headless:${placeId}`;
+    if (here.length === 0 || here.some((instance) => instance.headless !== true || instance.instanceId !== instanceId)) return undefined;
+    return {
+      instance_id: instanceId,
+      state: 'connected',
+      source: 'published_place',
+      headless: true,
+      already_open: true,
+      place_id: placeId,
+      connected: true,
+      roles: here.map((instance) => instance.role).sort(),
+      message: 'A headless Studio already has this place open, so nothing was launched. Pass this instance_id to work in it. Other clients may be using it too: close it only when nobody needs it.',
+    };
+  }
+
   /** Whether a Studio this server launched still has this place file open. */
   private async _isPlaceFileOpen(file: string): Promise<boolean> {
     const wanted = path.resolve(file).toLowerCase();
@@ -4578,12 +4558,16 @@ export class RobloxStudioTools {
       });
     }
     let record: ManagedStudioInstance | undefined;
+    this.studioLaunching = true;
     try {
       return await launch((started) => { record = started; });
     } finally {
       void this._studioSettled(record)
         .catch((error: unknown) => console.warn(`[robloxstudio-mcp] a launched Studio could not be watched: ${error instanceof Error ? error.message : String(error)}`))
-        .finally(release);
+        .finally(() => {
+          this.studioLaunching = false;
+          release();
+        });
     }
   }
 
@@ -4618,8 +4602,11 @@ export class RobloxStudioTools {
     timeoutMs: number,
   ): Promise<PublicPluginInstance | undefined> {
     const deadline = Date.now() + timeoutMs;
+    /** The look at Studio's process, one at a time and beside the wait: a list takes a second, and a session that connected needs none. */
+    let look: Promise<void> | undefined;
+    let failed: { error: unknown } | undefined;
     while (Date.now() < deadline) {
-      await this.instanceManager.refresh(record);
+      if (failed !== undefined) throw failed.error;
       if (record.state === 'failed' || record.state === 'exited' || record.closedAt !== undefined) {
         return undefined;
       }
@@ -4633,6 +4620,9 @@ export class RobloxStudioTools {
       for (const candidate of candidates) {
         if (await this._launchedSession(record, candidate)) return candidate;
       }
+      look ??= (async () => { await this.instanceManager.refresh(record); })()
+        .catch((error: unknown) => { failed = { error }; })
+        .finally(() => { look = undefined; });
       await this._peersChanged(500);
     }
     return undefined;
@@ -4654,6 +4644,27 @@ export class RobloxStudioTools {
       // A session that does not answer is not proven headless; the launch keeps looking and its timeout reports it.
       return false;
     }
+  }
+
+  /**
+   * Takes a closed Studio's peers out of the bridge: now, and once more a little later, for a peer whose last report
+   * crossed the close. The answer does not wait for the second one: Studio's process has ended. An id is a place's, not
+   * a Studio's: `closed` holds the sessions the closed Studio had, and a session that opened since is another Studio.
+   */
+  private async _forgetClosedStudio(instanceId: string, closed: ReadonlySet<string>): Promise<void> {
+    const forget = async () => {
+      if ([...this._sessionsOf(instanceId)].some((session) => !closed.has(session))) return;
+      await this.bridge.unregisterInstanceIdEverywhere(instanceId);
+    };
+    await forget();
+    setTimeout(() => {
+      forget()
+        .catch((error: unknown) => console.warn(`[robloxstudio-mcp] a closed Studio's late peers could not be taken out: ${error instanceof Error ? error.message : String(error)}`));
+    }, 500).unref();
+  }
+
+  private _sessionsOf(instanceId: string): ReadonlySet<string> {
+    return new Set(this.bridge.getInstances().filter((instance) => instance.instanceId === instanceId).map((instance) => instance.pluginSessionId));
   }
 
   private _managedStatus(record: ManagedStudioInstance): Record<string, unknown> {
@@ -4813,7 +4824,8 @@ export class RobloxStudioTools {
         if (!record && connected.length === 0) {
           return this._textResult({ error: 'Instance is not connected or managed.', instance_id });
         }
-        if (record) return this._textResult(this._managedStatus(record));
+        // A closed record beside a connected Studio is an earlier one of the same place.
+        if (record && (record.closedAt === undefined || connected.length === 0)) return this._textResult(this._managedStatus(record));
         return this._textResult({
           instance_id,
           managed: false,
@@ -4842,32 +4854,32 @@ export class RobloxStudioTools {
         record = await this.instanceManager.getByLaunchId(launch_id);
         if (!record) return this._textResult({ error: 'Launch is not managed.', launch_id });
         const connectedInstanceId = record.instanceId;
-        const closeResult = record.closedAt === undefined
+        const sessions = connectedInstanceId === undefined ? undefined : this._sessionsOf(connectedInstanceId);
+        const closeResult: ManagedStudioCloseResult = record.closedAt === undefined
           ? await this.instanceManager.close(record)
-          : { status: 'already_closed' as const };
-        if (connectedInstanceId) {
-          await this.bridge.unregisterInstanceIdEverywhere(connectedInstanceId);
-          await sleep(500);
-          await this.bridge.unregisterInstanceIdEverywhere(connectedInstanceId);
-        }
+          : { status: 'already_closed', earlier: true };
+        const closedNow = closeResult.status === 'closed' || (closeResult.status === 'already_closed' && closeResult.earlier !== true);
+        if (closedNow && connectedInstanceId !== undefined && sessions !== undefined) await this._forgetClosedStudio(connectedInstanceId, sessions);
         return this._textResult({
           ...this._managedStatus(record),
           close_status: closeResult.status,
+          ...savedByClose(closeResult),
           message: closeResult.status === 'already_closed'
             ? 'Studio instance was already closed.'
             : 'Studio instance closed.',
         });
       }
       if (instance_id) {
-        const recordBeforeClose = await this.instanceManager.get(instance_id);
+        const sessions = this._sessionsOf(instance_id);
         const managedClose = await this.instanceManager.closeByInstanceId(instance_id);
-        if (managedClose.status !== 'not_found') {
-          await this.bridge.unregisterInstanceIdEverywhere(instance_id);
-          await sleep(500);
-          await this.bridge.unregisterInstanceIdEverywhere(instance_id);
+        // The Studio Tessel launched was closed before, and the place is open again: that Studio is the one to close.
+        const closedEarlier = managedClose.status === 'already_closed' && managedClose.earlier === true;
+        const reopened = closedEarlier && this.bridge.getPublicInstances().some((instance) => instance.instanceId === instance_id && instance.role === 'edit');
+        if (managedClose.status !== 'not_found' && !reopened) {
+          if (!closedEarlier) await this._forgetClosedStudio(instance_id, sessions);
           const closedRecord = managedClose.launchId
             ? await this.instanceManager.getByLaunchId(managedClose.launchId)
-            : recordBeforeClose;
+            : undefined;
           return this._textResult({
             ...(closedRecord ? this._managedStatus(closedRecord) : { instance_id }),
             close_status: managedClose.status,
@@ -4888,14 +4900,13 @@ export class RobloxStudioTools {
         }
         try {
           await this.instanceManager.closeConnectedInstance(edit);
-          await sleep(500);
         } catch (error) {
           return this._textResult({
             error: error instanceof Error ? error.message : String(error),
             instance_id,
           });
         }
-        await this.bridge.unregisterInstanceIdEverywhere(instance_id);
+        await this._forgetClosedStudio(instance_id, sessions);
         return this._textResult({
           instance_id,
           close_status: 'closed',
@@ -4915,13 +4926,9 @@ export class RobloxStudioTools {
         record = active[0];
       }
 
-      // A headless Studio is asked to save and close its place first, which needs its session.
-      if (record.instanceId && !isHeadlessLaunch(record)) await this.bridge.unregisterInstanceIdEverywhere(record.instanceId);
+      const sessions = record.instanceId === undefined ? undefined : this._sessionsOf(record.instanceId);
       const closeResult = await this.instanceManager.close(record);
-      if (record.instanceId) {
-        await sleep(500);
-        await this.bridge.unregisterInstanceIdEverywhere(record.instanceId);
-      }
+      if (record.instanceId !== undefined && sessions !== undefined) await this._forgetClosedStudio(record.instanceId, sessions);
       return this._textResult({
         ...this._managedStatus(record),
         close_status: closeResult.status,
@@ -4993,9 +5000,19 @@ export class RobloxStudioTools {
       });
     }
     if (launchSource === 'published_place' && placeId !== undefined && await this._isLatestPublishedPlaceOpen(placeId)) {
+      const open = this._openHeadlessOf(placeId);
+      // A caller that asked for a window by name does not get a Studio without one in its place.
+      if (open !== undefined && request.headless !== false) return this._textResult(open);
+      const connected = [...new Set(this.bridge.getInstances()
+        .filter((instance) => instance.placeId === placeId || instance.instanceId === `place:${placeId}`)
+        .map((instance) => instance.instanceId))];
       return this._textResult({
         error: 'Place is already open.',
-        message: `place_id ${placeId} is already connected. Use the existing instance or launch a specific place_revision.`,
+        message: open === undefined
+          ? connected.length > 0
+            ? `place_id ${placeId} is already open in ${connected.join(', ')}. Work there: a second Studio of this place cannot connect while that one is open.`
+            : `place_id ${placeId} is already open in a Studio this server launched, which is not connected. Close it first (launch_id from action=status).`
+          : `place_id ${placeId} is open in the headless Studio ${String(open.instance_id)}. Work there, or close it before you open the place with a window.`,
       });
     }
 
@@ -5033,7 +5050,7 @@ export class RobloxStudioTools {
     const connected = await this._waitForManagedEditConnection(record, beforeKeys, timeoutMs);
     if (!connected) {
       if (record.state === 'launching') {
-        await this.instanceManager.markFailed(record, 'Studio launched, but the MCP plugin did not connect before timeout.');
+        await this.instanceManager.markFailed(record, LAUNCH_NOT_CONNECTED);
       }
       if (record.closedAt === undefined) {
         try {
@@ -5044,7 +5061,7 @@ export class RobloxStudioTools {
       }
       return this._textResult({
         ...this._managedStatus(record),
-        error: record.failureReason ?? 'Studio launched, but the MCP plugin did not connect before timeout.',
+        error: record.failureReason ?? LAUNCH_NOT_CONNECTED,
         ...(headless ? { headless_hint: NOT_HEADLESS_STUDIO } : {}),
       });
     }
@@ -5098,6 +5115,8 @@ export class RobloxStudioTools {
         message: body.success === true
           ? `Playtest did not become ready${body.timedOut === false ? '' : ' before timeout'}.${diagnosis}`
           : body.message ?? 'Playtest did not start.',
+        // Studio took the start and has not ended the test: it may still run or come up.
+        ...(body.success === true && body.timedOut !== false ? { playPressed: true } : {}),
         roles: Array.isArray(body.roles) ? body.roles : undefined,
         runtimePeer: body.runtimePeer && typeof body.runtimePeer === 'object' ? body.runtimePeer : undefined,
       });
@@ -6772,7 +6791,7 @@ export class RobloxStudioTools {
       if (r.status === 'fulfilled') {
         body[peer] = r.value.result;
       } else {
-        body[peer] = { error: 'disconnected' };
+        body[peer] = { error: errorMessage(r.reason) };
       }
     }
 
@@ -6820,7 +6839,7 @@ export class RobloxStudioTools {
       if (r.status === 'fulfilled') {
         body[peer] = r.value.result;
       } else {
-        body[peer] = { error: 'disconnected' };
+        body[peer] = { error: errorMessage(r.reason) };
       }
     }
 

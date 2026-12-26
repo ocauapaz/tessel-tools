@@ -1,0 +1,62 @@
+[package]
+name = "tessel-search"
+version = "0.5.0"
+description = "Fast code search, file listing, code map and import links of any folder: a library, a CLI and an MCP server in one executable"
+license = "AGPL-3.0-or-later"
+edition = "2021"
+publish = false
+
+# Its own workspace: Tessel's addon (tools/tessel/apps/desktop/src-tauri/crates/tessel-native)
+# uses the library through a path dependency, without the CLI.
+[workspace]
+
+[lib]
+name = "tessel_search"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tessel-search"
+path = "src/main.rs"
+required-features = ["cli"]
+
+# The kernels of the search on the graphics card: how they are made and proved.
+[[example]]
+name = "gpu_lab"
+required-features = ["cli"]
+
+[[example]]
+name = "gpu_mcp"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The executable: the CLI, the MCP server and the installer.
+cli = ["dep:serde_json", "dep:globset"]
+
+[dependencies]
+globset = { version = "0.4", optional = true }
+ignore = "0.4"
+memchr = "2"
+memmap2 = "0.9"
+notify = "9"
+# The same regex dialect as `git grep -P`.
+pcre2 = "0.2"
+rayon = "1"
+# Outline patterns, and the fast candidate search where it reads a pattern as PCRE2 does.
+regex = "1"
+# What a pattern needs of a file, read by the parser of `regex`.
+regex-syntax = "0.8"
+# preserve_order: install rewrites a client's config with its keys in their order.
+serde_json = { version = "1", optional = true, features = ["preserve_order"] }
+
+# As in Tessel's host: the file and line of our own code, and no debug information of a dependency.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

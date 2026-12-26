@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
  * The Tessel runtime chunk: every Studio handler as one Luau source, built by
  * `scripts/build-runtime.mjs` into `studio-plugin/TesselRuntime.luau`. The
  * bridge sends it once to each DataModel through the built-in `execute_luau`,
- * and it leaves `_G.__TesselRuntime = { version, dispatch, has, provide }` there.
+ * and it leaves `_G.__TesselRuntime = { version, dispatch, stop, has, provide }` there.
  *
  * A module that one rare handler needs and that is most of the chunk's bytes
  * (LibMP, for the micro profiler) is a lazy module: the file holds it after the

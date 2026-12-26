@@ -30,6 +30,13 @@ describe('plainCommand', () => {
     expect(plain(command)).toBeNull();
   });
 
+  test('leaves a long path with a comma after it to PowerShell at once', () => {
+    const started = performance.now();
+    expect(plain("Select-String Server/PVWarriorService.luau,Server/PVEnemyService.luau -Pattern 'Respawn|Regen'")).toBeNull();
+    // A pattern that backtracks over it takes far longer; a busy PC alone can pause a test for a second.
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
   test('leaves && and || to a PowerShell that has none', () => {
     expect(plain('echo a && echo b', false)).toBeNull();
     expect(plain('echo a; echo b', false)).toHaveLength(2);

@@ -1,5 +1,7 @@
 node_modules/
 dist/
+target/
+packages/robloxstudio-mcp/bin/
 coverage/
 *.tsbuildinfo
 *.log

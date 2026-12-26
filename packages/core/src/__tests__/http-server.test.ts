@@ -1,11 +1,13 @@
 import request from 'supertest';
-import { TOOL_HANDLERS, createHttpServer, type RobloxStudioHttpApp } from '../http-server.js';
+import { TOOL_HANDLERS, createHttpServer, listenWithRetry, type RobloxStudioHttpApp } from '../http-server.js';
 import { RobloxStudioTools } from '../tools/index.js';
 import { TOOL_CATALOG_DIGEST } from '../tools/catalog-digest.js';
 import { BridgeService, DEFAULT_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT } from '../bridge-service.js';
 import { StudioInstanceManager } from '../studio-instance-manager.js';
 import { detectStudioPlatform } from '../studio-platform.js';
 import * as fs from 'fs';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -46,6 +48,23 @@ describe('HTTP Server', () => {
 
   afterEach(() => {
     bridge.clearAllPendingRequests();
+  });
+
+  test('keeps an idle connection for its caller for 65 s, and a stop does not wait for it', async () => {
+    const { server } = await listenWithRetry(app, '127.0.0.1', 0, 1);
+    const agent = new http.Agent({ keepAlive: true });
+    try {
+      const { port } = server.address() as AddressInfo;
+      const headers = await new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+        http.get({ port, host: '127.0.0.1', path: '/health', agent }, (response) => {
+          response.resume().on('end', () => resolve(response.headers));
+        }).on('error', reject);
+      });
+      expect(headers['keep-alive']).toBe('timeout=65');
+      await new Promise<void>((resolve, reject) => { server.close((error) => (error ? reject(error) : resolve())); });
+    } finally {
+      agent.destroy();
+    }
   });
 
   describe('Health Check', () => {
