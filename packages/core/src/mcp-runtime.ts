@@ -57,7 +57,7 @@ const INTERNAL_RESULT_KEYS = new Set([
 ]);
 
 // The code tools (code-tools/tools.ts) answer in plain text too.
-const TEXT_RESULT_TOOLS = new Set(['get_roblox_docs', 'read_file', 'search_code', 'code_map', 'edit_file', 'write_file', 'git', 'shell']);
+const TEXT_RESULT_TOOLS = new Set(['get_roblox_docs', 'search_catalog', 'read_file', 'search_code', 'code_map', 'edit_file', 'write_file', 'git', 'shell']);
 // These remain in the inspector catalog because they do not mutate the
 // DataModel, but they can write caller-selected files on the MCP host.
 const SIDE_EFFECTING_READ_TOOLS = new Set([

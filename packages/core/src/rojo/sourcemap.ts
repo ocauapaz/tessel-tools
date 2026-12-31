@@ -121,7 +121,9 @@ export function scriptsOnly(tree: SourcemapNode): SourcemapNode {
  * Rojo's own map from instances to files. Paths in it are relative to the
  * project folder; `--absolute` is avoided because Rojo printed Windows
  * verbatim paths there until rojo-rbx/rojo#1290. `nonScripts` also lists
- * instances with no script in them, such as an empty Folder.
+ * instances with no script in them, such as an empty Folder. For a project
+ * with no script at all Rojo prints `null` without it, so the whole map is
+ * asked for, which has the root.
  */
 export async function loadSourcemap(projectFile: string, run: RojoRunner, options: { nonScripts?: boolean } = {}): Promise<SourcemapNode> {
   let output: string;
@@ -137,5 +139,6 @@ export async function loadSourcemap(projectFile: string, run: RojoRunner, option
   } catch {
     throw new RojoError('rojo_link_invalid', `rojo sourcemap did not print JSON: ${oneLine(output).slice(0, 200)}`);
   }
+  if (parsed === null && !options.nonScripts) return scriptsOnly(await loadSourcemap(projectFile, run, { nonScripts: true }));
   return validateSourcemap(parsed);
 }

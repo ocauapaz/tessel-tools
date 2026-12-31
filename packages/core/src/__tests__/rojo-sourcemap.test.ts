@@ -29,6 +29,22 @@ describe('rojo sourcemap', () => {
     await expect(loadSourcemap('/games/My Game/default.project.json', run)).resolves.toEqual(tree);
     expect(seen).toEqual([{ args: ['sourcemap', 'default.project.json'], cwd: '/games/My Game' }]);
   });
+  test('a project with no script, for which rojo prints null, is asked for whole and answers with its root', async () => {
+    const seen: string[][] = [];
+    const whole = { name: 'Empty', className: 'DataModel', filePaths: ['default.project.json'], children: [{ name: 'ServerScriptService', className: 'ServerScriptService' }] };
+    const run: RojoRunner = async (args) => { seen.push(args); return args.includes('--include-non-scripts') ? JSON.stringify(whole) : 'null\n'; };
+    await expect(loadSourcemap('/p/default.project.json', run)).resolves.toEqual({ name: 'Empty', className: 'DataModel' });
+    expect(seen).toEqual([['sourcemap', 'default.project.json'], ['sourcemap', 'default.project.json', '--include-non-scripts']]);
+  });
+  test('null for the whole map is an error, asked for once', async () => {
+    let runs = 0;
+    const run: RojoRunner = async () => { runs += 1; return 'null\n'; };
+    await expect(loadSourcemap('/p/default.project.json', run, { nonScripts: true })).rejects.toMatchObject({ code: 'rojo_link_invalid' });
+    expect(runs).toBe(1);
+    // Asked for the scripts first, the whole map that is null too is the same error, not a loop.
+    await expect(loadSourcemap('/p/default.project.json', run)).rejects.toMatchObject({ code: 'rojo_link_invalid' });
+    expect(runs).toBe(3);
+  });
   test('the whole map without what is no script and holds none is the map of the scripts', () => {
     const whole = { name: 'Game', className: 'DataModel', filePaths: ['default.project.json'], children: [
       { name: 'Workspace', className: 'Workspace', children: [{ name: 'Door', className: 'Model', filePaths: ['src/Door.rbxm'], children: [{ name: 'Leaf', className: 'Part' }] }] },

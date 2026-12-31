@@ -385,14 +385,14 @@ describe('NativeStudioTransport', () => {
     studio.placeId = 99;
     await transport.tick();
     const names = () => studio.calls.map((call) => call.name).filter((name) => name === 'save_place' || name === 'close_place');
-    expect(await bridge.sendRequest('/api/headless-session', {}, 'place:99', 'edit')).toEqual({ success: true, headless: false });
+    expect(await bridge.sendRequest('/api/headless-session', {}, 'place:99', 'edit')).toEqual({ success: true, headless: false, studio_id: expect.any(String) });
     // A Studio with a window is never closed this way.
     expect(await bridge.sendRequest('/api/close-headless-place', {}, 'place:99', 'edit')).toEqual({ error: expect.stringContaining('not a headless session') });
     expect(names()).toEqual([]);
 
     studio.headless = true;
     await transport.tick();
-    expect(await bridge.sendRequest('/api/headless-session', {}, 'place:99', 'edit')).toEqual({ success: true, headless: true });
+    expect(await bridge.sendRequest('/api/headless-session', {}, 'place:99', 'edit')).toEqual({ success: true, headless: true, studio_id: expect.any(String) });
     // The Edit capture never calls back with no window: it says so at once.
     expect(await bridge.sendRequest('/api/capture-screenshot', {}, 'place:99', 'edit')).toEqual({ error: expect.stringContaining('no window') });
     // A save that fails leaves the place open.
@@ -415,7 +415,7 @@ describe('NativeStudioTransport', () => {
     studio.headless = true;
     studio.file = 'game-a.rbxl';
     await transport.tick();
-    expect(await bridge.sendRequest('/api/headless-session', {}, 'anon:guid-1', 'edit')).toEqual({ success: true, headless: true, file: 'game-a.rbxl' });
+    expect(await bridge.sendRequest('/api/headless-session', {}, 'anon:guid-1', 'edit')).toEqual({ success: true, headless: true, studio_id: expect.any(String), file: 'game-a.rbxl' });
     transport.close();
   });
 

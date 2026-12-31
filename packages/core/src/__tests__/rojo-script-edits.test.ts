@@ -273,6 +273,8 @@ describe('script edits on a Rojo-linked place', () => {
     const result = body(await tools.findAndReplaceInScripts('x', 'y', {}));
     expect(result.errorCode).toBe('rojo_bulk_edit_refused');
     expect(calls.filter((call) => call.endpoint === '/api/find-and-replace-in-scripts').every((call) => call.data.dryRun === true)).toBe(true);
+    // Only its paths are read: the replace that follows checks the syntax.
+    expect(calls.filter((call) => call.endpoint === '/api/find-and-replace-in-scripts').every((call) => call.data.__mcp_skip_syntax === true)).toBe(true);
   });
 
   test('find_and_replace guard: a RojoError while resolving ownership is reported, not thrown', async () => {

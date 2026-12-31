@@ -385,11 +385,17 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       expect(launcher.stderr).toBe('');
       expect(launcher.status).toBe(0);
       await new Promise((resolve) => setTimeout(resolve, 1_000));
+      // A busy computer can take longer than that to start the script, which then runs for 30 s.
+      const written = () => fs.existsSync(seen) && fs.statSync(seen).size > 0;
+      for (const deadline = Date.now() + 15_000; !written() && Date.now() < deadline;) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
       expect(() => process.kill(pid as number, 0)).not.toThrow();
       expect(fs.readFileSync(seen, 'utf8')).toBe('kept');
     } finally {
       try { process.kill(pid as number); } catch { /* it ended with the job, which the test reports */ }
-      fs.rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
+      // Windows frees the folder a moment after the kill, and rmSync fails with EPERM without a retry.
+      await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 90_000);
 
@@ -606,44 +612,48 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
   });
 
   test('manage_instance starts one Studio at a time, and each launch takes the Studio of its own place', async () => {
-    // Two Studios that started together shared one sign-in token: Roblox refused the second and it erased the sign-in (seen live on 2026-12-22).
-    const bridge = new BridgeService();
-    const tools = trackedTools(bridge);
-    const answers: Record<string, unknown> = {
-      'headless:111': { success: true, headless: true },
-      'headless:222': { success: true, headless: true },
-    };
-    jest.spyOn((tools as any).client, 'request').mockImplementation(async (...args: unknown[]) => answers[args[2] as string]);
-    jest.spyOn(tools as any, '_deriveUniverseId').mockResolvedValue(456);
-    const starting: number[] = [];
-    let open = 0;
-    const launch = jest.fn(async (options: any) => {
-      starting.push(++open);
-      return { ...options, recordId: `launch-${options.placeId}`, exe: 'RobloxStudioBeta.exe', args: ['--headless'], launchedAt: Date.now(), state: 'launching' };
+    await withStudioLogs(async (write) => {
+      // Two Studios that started together shared one sign-in token: Roblox refused the second and it erased the sign-in (seen live on 2026-12-22).
+      const bridge = new BridgeService();
+      const tools = trackedTools(bridge);
+      const answers: Record<string, unknown> = {
+        'headless:111': { success: true, headless: true, studio_id: 'STUDIO-111' },
+        'headless:222': { success: true, headless: true, studio_id: 'STUDIO-222' },
+      };
+      jest.spyOn((tools as any).client, 'request').mockImplementation(async (...args: unknown[]) => answers[args[2] as string]);
+      jest.spyOn(tools as any, '_deriveUniverseId').mockResolvedValue(456);
+      const starting: number[] = [];
+      let open = 0;
+      const launch = jest.fn(async (options: any) => {
+        starting.push(++open);
+        const args = ['-placeId', String(options.placeId), '--headless'];
+        write(String(options.placeId), args, `Opened place ${options.placeId} in headless session STUDIO-${options.placeId}`);
+        return { ...options, recordId: `launch-${options.placeId}`, exe: 'RobloxStudioBeta.exe', args, launchedAt: Date.now(), state: 'launching' };
+      });
+      (tools as any).instanceManager = {
+        list: () => [], launch, refresh: async (record: unknown) => record, pendingLaunches: async () => [],
+        attachInstanceId: async (record: any, id: string) => { record.instanceId = id; record.state = 'connected'; open -= 1; },
+      };
+      const register = (placeId: number) => bridge.registerInstance({
+        ...READY, pluginSessionId: `s-${placeId}`, physicalSessionId: `s-${placeId}`, instanceId: `headless:${placeId}`, placeId, headless: true,
+      });
+      const request = (placeId: number) => tools.manageInstance({ action: 'launch', source: 'published_place', place_id: placeId, headless: true, timeout_ms: 5000 });
+      const first = request(111);
+      const second = request(222);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(launch).toHaveBeenCalledTimes(1);
+      // Another place's headless Studio connects first: the launch of 111 does not take it.
+      register(222);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(launch).toHaveBeenCalledTimes(1);
+      bridge.unregisterInstance('s-222');
+      register(111);
+      expect(JSON.parse((await first).content[0].text)).toMatchObject({ instance_id: 'headless:111' });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      register(222);
+      expect(JSON.parse((await second).content[0].text)).toMatchObject({ instance_id: 'headless:222' });
+      expect(starting).toEqual([1, 1]);
     });
-    (tools as any).instanceManager = {
-      list: () => [], launch, refresh: async (record: unknown) => record, pendingLaunches: async () => [],
-      attachInstanceId: async (record: any, id: string) => { record.instanceId = id; record.state = 'connected'; open -= 1; },
-    };
-    const register = (placeId: number) => bridge.registerInstance({
-      ...READY, pluginSessionId: `s-${placeId}`, physicalSessionId: `s-${placeId}`, instanceId: `headless:${placeId}`, placeId, headless: true,
-    });
-    const request = (placeId: number) => tools.manageInstance({ action: 'launch', source: 'published_place', place_id: placeId, headless: true, timeout_ms: 5000 });
-    const first = request(111);
-    const second = request(222);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(launch).toHaveBeenCalledTimes(1);
-    // Another place's headless Studio connects first: the launch of 111 does not take it.
-    register(222);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(launch).toHaveBeenCalledTimes(1);
-    bridge.unregisterInstance('s-222');
-    register(111);
-    expect(JSON.parse((await first).content[0].text)).toMatchObject({ instance_id: 'headless:111' });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    register(222);
-    expect(JSON.parse((await second).content[0].text)).toMatchObject({ instance_id: 'headless:222' });
-    expect(starting).toEqual([1, 1]);
   });
 
   test('manage_instance does not open a place file a Studio it launched still has open', async () => {
@@ -656,23 +666,77 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
     expect(launch).not.toHaveBeenCalled();
   });
 
-  test('a headless launch of a file takes only the headless Studio that opened that file', async () => {
-    const tools = trackedTools(new BridgeService());
-    const taken = (tools as unknown as {
-      _launchedSession(record: Record<string, unknown>, instance: typeof READY): Promise<boolean>;
-    })._launchedSession.bind(tools);
-    const record = { source: 'local_file', localPlaceFile: path.join('E:', 'games', 'Alpha.rbxl'), args: ['--headless'] };
-    const answered = jest.spyOn((tools as any).client, 'request');
-    for (const [answer, expected] of [
-      [{ headless: true, file: 'alpha.rbxl' }, true],
-      [{ headless: true, file: 'Beta.rbxl' }, false],
-      [{ headless: false, file: 'Alpha.rbxl' }, false],
-      // A Studio that does not say its file: launches run one at a time, so it is this one's.
-      [{ headless: true }, true],
-    ] as const) {
-      answered.mockResolvedValue(answer);
-      expect(await taken(record, READY)).toBe(expected);
+  /** Studio's own logs, in a folder of the test's: what ties a launched process to the session Studio lists. */
+  async function withStudioLogs(run: (write: (name: string, args: readonly string[], after: string) => void) => Promise<void>): Promise<void> {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-home-'));
+    const before = process.env.LOCALAPPDATA;
+    process.env.LOCALAPPDATA = home;
+    const logs = path.join(home, 'Roblox', 'logs');
+    fs.mkdirSync(logs, { recursive: true });
+    // The next whole second: a log's name has no fraction, and Studio opens it after its process began.
+    const stamp = () => new Date(Date.now() + 1000).toISOString().replace(/\.\d+|[-:]/g, '');
+    try {
+      await run((name, args, after) => fs.writeFileSync(
+        path.join(logs, `0.752.0.1_${stamp()}_Studio_${name}_last.log`),
+        `Command line:\r\nRobloxStudioBeta.exe ${args.join(' ')}\r\n2026,2eb8,6,Info [FLog::HeadlessMcp] ${after}\r\n`,
+      ));
+    } finally {
+      if (before === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = before;
+      fs.rmSync(home, { recursive: true, force: true });
     }
+  }
+
+  test('two headless launches that overlap each take the Studio of their own process, and a close never ends the other', async () => {
+    await withStudioLogs(async (write) => {
+      const bridge = new BridgeService();
+      // Two programs on one computer: each has its own launches and sees every Studio.
+      const [one, two] = [trackedTools(bridge), trackedTools(bridge)] as any[];
+      const launchOf = (folder: string) => ({
+        source: 'local_file', localPlaceFile: path.join(folder, 'Game.rbxl'), args: ['-localPlaceFile', path.join(folder, 'Game.rbxl'), '--headless'],
+        launchedAt: Date.now(), state: 'launching', spawnPid: 1,
+      });
+      const [first, second] = [launchOf('first'), launchOf('second')];
+      write('AAAAA', first.args, `Opened ${first.localPlaceFile} in headless session STUDIO-1`);
+      write('BBBBB', second.args, `Opened ${second.localPlaceFile} in headless session STUDIO-2`);
+      // Studio lists one name for both files.
+      const studioOf: Record<string, string> = { 'anon:1': 'STUDIO-1', 'anon:2': 'STUDIO-2' };
+      const asked: string[] = [];
+      for (const tools of [one, two]) {
+        tools.instanceManager.refresh = async (record: unknown) => record;
+        jest.spyOn(tools.client, 'request').mockImplementation(async (...args: unknown[]) => {
+          const [endpoint, , id] = args as [string, unknown, string];
+          if (endpoint === '/api/close-headless-place') { asked.push(id); return { saved: 'Saved' }; }
+          return { success: true, headless: true, studio_id: studioOf[id], file: 'Game.rbxl' };
+        });
+      }
+      const waits = [one._waitForManagedEditConnection(first, new Set(), 5000), two._waitForManagedEditConnection(second, new Set(), 5000)];
+      // The second launch's Studio connects first.
+      for (const n of [2, 1]) bridge.registerInstance({ ...READY, pluginSessionId: `s-${n}`, physicalSessionId: `s-${n}`, instanceId: `anon:${n}`, placeId: 0, headless: true });
+      expect((await Promise.all(waits)).map((instance) => instance?.instanceId)).toEqual(['anon:1', 'anon:2']);
+
+      await expect(one.instanceManager.headlessPlaceCloser('anon:2', first)).rejects.toThrow('another Studio than the one this launch started');
+      expect(asked).toEqual([]);
+      expect(await one.instanceManager.headlessPlaceCloser('anon:1', first)).toBe('Saved');
+      expect(asked).toEqual(['anon:1']);
+
+      // With no log of its own, a launch takes none; and one with a window takes no headless Studio.
+      const unproven = { ...launchOf('third'), launchedAt: Date.now() };
+      const session = bridge.getPublicInstances()[0];
+      expect(await one._launchedSession(unproven, session)).toBe(false);
+      expect(await one._launchedSession({ ...first, args: ['--task', 'EditFile'] }, session)).toBe(false);
+    });
+  });
+
+  test('a close of a headless Studio that lost its place asks nothing of a Studio that is not connected', async () => {
+    await withStudioLogs(async (write) => {
+      const tools = trackedTools(new BridgeService());
+      const request = jest.spyOn((tools as any).client, 'request');
+      const args = ['-placeId', '5', '--headless'];
+      write('AAAAA', args, "Closed the headless session's place from place 5: DataModel released");
+      expect(await (tools as any).instanceManager.headlessPlaceCloser('headless:5', { args, launchedAt: Date.now(), placeId: 5 })).toEqual({ placeGone: true });
+      expect(request).not.toHaveBeenCalled();
+    });
   });
 
   test('manage_instance allows launching an explicit past revision for an already connected place', async () => {
@@ -1655,6 +1719,13 @@ if (-not [RuntimeJob]::Join()) { throw 'The test could not join its job.' }`;
       expect(await manager.close(record)).toMatchObject({ status: 'closed', instanceId: 'anon:headless', saved: 'Saved' });
       expect(asked).toEqual(['anon:headless']);
       expect(stopped).toEqual([]);
+
+      // Studio had closed the place by itself: nothing is left to save, and the process is stopped with no wait for its exit.
+      const lost = await manager.launch({ source: 'local_file', localPlaceFile: placeFile, headless: true });
+      await manager.attachInstanceId(lost, 'anon:lost');
+      manager.headlessPlaceCloser = async () => ({ placeGone: true, recoveryFile: 'C:/AutoSaves/game.rbxl' });
+      expect(await manager.close(lost)).toMatchObject({ status: 'closed', saved: expect.stringContaining('C:/AutoSaves/game.rbxl') });
+      expect(stopped).toEqual([7654]);
     } finally {
       fs.rmSync(registryDir, { recursive: true, force: true });
     }

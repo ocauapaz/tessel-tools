@@ -37,17 +37,18 @@ export const psQuote = (text: string): string => `'${text.replace(/'/g, "''")}'`
 const POWERSHELL_CODE = "if ($? -or ($LASTEXITCODE -eq 0 -and $Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')) { $__tesselCode = 0 } elseif ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { $__tesselCode = $LASTEXITCODE } else { $__tesselCode = 1 }";
 
 /**
- * The script PowerShell runs for a command: UTF-8 out, no progress bars in the captured output, the command, and the
- * exit code it earned. PowerShell 7 colours a native program's redirected stderr with ANSI codes; plain text reads the
- * same in 5.1, which has no $PSStyle. The preamble is the command's first line, as the folder is in `warmShellScript`,
- * so an error names the same line of the command on both paths.
+ * What a PowerShell started for one command runs before anything else: UTF-8 out and no progress bars in the captured
+ * output. PowerShell 7 colours a native program's redirected stderr with ANSI codes; plain text reads the same in 5.1,
+ * which has no $PSStyle. It comes before the runner's first cmdlet: 5.1 may report progress as it looks that up, which
+ * opens its CLIXML on stderr in the console's code page, and every error after it then loses its accents.
  */
 const POWERSHELL_PREAMBLE = "$ProgressPreference = 'SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8";
 
-/** The command and the code it earns: `$LASTEXITCODE` starts at 0, so a failed cmdlet with no program answers 1. */
+/**
+ * The command and the code it earns: `$LASTEXITCODE` starts at 0, so a failed cmdlet with no program answers 1. That
+ * line comes first here and in `warmShellScript`, so an error names the same line of the command on both paths.
+ */
 const commandScript = (command: string): string => `$global:LASTEXITCODE = 0\n${command}\n${POWERSHELL_CODE}`;
-
-const powerShellScript = (command: string): string => `${POWERSHELL_PREAMBLE}; ${commandScript(command)}`;
 
 /** A command's end marker: what PowerShell writes last on stdout and stderr once the command's output is all out. */
 export const newEndMarker = (): string => `tessel-end-${randomUUID()}`;
@@ -90,6 +91,9 @@ export function warmShellScript(command: string, cwd: string): string {
  */
 export const POWERSHELL_ARGS: readonly string[] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand"];
 
+/** The line PowerShell opens its CLIXML with, at its first record: what a program wrote before it may come first. */
+const CLIXML_HEADER = /^#< CLIXML\r?$/m;
+
 /** The environment variable that hands a started-for-the-command PowerShell its script; the runner removes it first. */
 export const SHELL_SCRIPT_VARIABLE = "TESSEL_SHELL_SCRIPT";
 
@@ -103,11 +107,11 @@ export function shellInvocation(
 ): { file: string; args: string[]; env?: Record<string, string>; marker?: string } {
   if (platform !== "win32") return { file: "bash", args: ["-lc", command] };
   // A .NET call, not Remove-Item: the cmdlet's module load cost a cold start about 70 ms.
-  const runner = `$__tesselScript = $env:${SHELL_SCRIPT_VARIABLE}\n[Environment]::SetEnvironmentVariable('${SHELL_SCRIPT_VARIABLE}', $null)\n${powerShellRunner(marker)}`;
+  const runner = `${POWERSHELL_PREAMBLE}\n$__tesselScript = $env:${SHELL_SCRIPT_VARIABLE}\n[Environment]::SetEnvironmentVariable('${SHELL_SCRIPT_VARIABLE}', $null)\n${powerShellRunner(marker)}`;
   return {
     file: powershell,
     args: [...POWERSHELL_ARGS, Buffer.from(runner, "utf16le").toString("base64")],
-    env: { [SHELL_SCRIPT_VARIABLE]: powerShellScript(command) },
+    env: { [SHELL_SCRIPT_VARIABLE]: commandScript(command) },
     marker,
   };
 }
@@ -271,7 +275,7 @@ export function runProcess(
     const markerEnd = (): void => {
       if (settled || outEnd === undefined || errEnd === undefined) return;
       const code = outEnd.exec(stdout.slice(-200));
-      if (code === null || !stdout.endsWith(code[0]) || !stderr.endsWith(`\n${marker}\n`) || whole.stderr.head.startsWith("#< CLIXML")) return;
+      if (code === null || !stdout.endsWith(code[0]) || !stderr.endsWith(`\n${marker}\n`) || CLIXML_HEADER.test(whole.stderr.head) || CLIXML_HEADER.test(stderr)) return;
       const exited = child.exitCode !== null || child.signalCode !== null
         ? Promise.resolve()
         : new Promise<void>((settle) => { child.once("exit", () => settle()); });
@@ -324,11 +328,13 @@ const NATIVE_STDERR_FRAME = /\r?\n[^\r\n]*\r?\n\+ [^\r\n]*\r?\n\+ ~+[ \t]*\r?\n[
  * Windows PowerShell started with -EncodedCommand writes its own errors and warnings to a
  * redirected stderr as CLIXML blocks; each block becomes the text it holds, without the frame
  * around a program's stderr (its first line keeps the `program : ` PowerShell starts it with).
+ * The header line goes on its own: PowerShell writes it at its first record and the block as it
+ * exits, so what a program wrote in between separates them, and a running job has no block yet.
  * Anything else in stderr (a program's own output) is kept as it is.
  */
 export function plainStderr(text: string): string {
-  if (!text.includes("<Objs")) return text;
-  return text.replace(/(?:#< CLIXML\r?\n)?<Objs\b[\s\S]*?<\/Objs>/g, (block) =>
+  if (!text.includes("<Objs") && !text.includes("#< CLIXML")) return text;
+  return text.replace(/^#< CLIXML\r?\n/gm, "").replace(/<Objs\b[\s\S]*?<\/Objs>/g, (block) =>
     [...block.matchAll(/<S S="(?:Error|Warning|Verbose|Debug)">([\s\S]*?)<\/S>/gi)].map((match) => unescapeClixml(match[1])).join("")
       .replace(NATIVE_STDERR_FRAME, "\n"));
 }

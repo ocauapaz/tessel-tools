@@ -1,6 +1,7 @@
 import { execFile, execFileSync, spawn } from 'child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'fs';
 import { randomUUID } from 'crypto';
+import { readdir, readFile } from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
@@ -17,6 +18,7 @@ import {
   type StudioPlatformCapabilities,
   type StudioProcessIdentityLauncher,
 } from './studio-platform.js';
+import { requireHeadlessStudio } from './studio-version.js';
 import {
   findVinegar,
   flatpakCanSee,
@@ -61,10 +63,91 @@ export function isHeadlessLaunch(record: Pick<ManagedStudioInstance, 'args'>): b
 /**
  * Saves and closes the place of a connected headless Studio through Studio itself, and answers what the save
  * said (Saved, or NotNeeded when there was nothing to save), or throws why it did not.
- * Stopping the process instead loses every edit that was not saved.
+ * Stopping the process instead loses every edit that was not saved. An answer of `placeGone` says that Studio closed
+ * the place by itself before, so its process holds nothing and never exits on its own.
  */
-export type HeadlessPlaceCloser = (instanceId: string) => Promise<string>;
+export type HeadlessPlaceCloser = (instanceId: string, record: ManagedStudioInstance) => Promise<string | HeadlessPlaceGone>;
 
+/** A headless Studio that closed its own place; `recoveryFile` is where it kept the edits it had. */
+export type HeadlessPlaceGone = { placeGone: true; recoveryFile?: string };
+
+/** Studio opens its log within a second of its start; the rest is for a busy computer. */
+const STUDIO_LOG_WITHIN_MS = 20_000;
+
+/**
+ * What a headless Studio's own log says of its place: gone when the last thing it did with it was to close it.
+ * `lines` is the whole log. The last open and close count, as one process may open its place again.
+ */
+export function headlessPlaceGone(lines: string, place: { placeId?: number; file?: string }): HeadlessPlaceGone | undefined {
+  const log = lines.replaceAll('\\', '/').toLowerCase();
+  const from = place.placeId !== undefined ? `place ${place.placeId}` : place.file?.replaceAll('\\', '/').toLowerCase();
+  if (from === undefined) return undefined;
+  const closedAt = log.lastIndexOf(`closed the headless session's place from ${from}:`);
+  if (closedAt < 0 || log.indexOf(' in headless session ', closedAt) >= 0) return undefined;
+  const recoveryFile = [...lines.slice(0, closedAt).matchAll(/Headless session \S+ kept its edits in ([^\r\n]+?\.rbxlx?)/g)].at(-1)?.[1];
+  return { placeGone: true, ...(recoveryFile === undefined ? {} : { recoveryFile }) };
+}
+
+type LoggedLaunch = Pick<ManagedStudioInstance, 'launchedAt' | 'nativeProcessStartedAt' | 'args'>;
+
+/** When the launched process began, in Unix ms: a FILETIME counts 100 ns steps from 1601. */
+function processBeganAt(record: LoggedLaunch): number {
+  if (record.nativeProcessStartedAt === undefined || !/^[1-9]\d*$/.test(record.nativeProcessStartedAt)) return record.launchedAt;
+  return Number(BigInt(record.nativeProcessStartedAt) / 10_000n) - 11_644_473_600_000;
+}
+
+const plainCommand = (command: string) => command.replaceAll('"', '').replaceAll('\\', '/').trim().toLowerCase();
+
+/**
+ * The log of the Studio process a launch started: begun as that process did, with that launch's own command line.
+ * Two such logs (another program opened the same file seconds apart) prove nothing, so neither is given.
+ */
+async function launchLog(
+  record: LoggedLaunch,
+  logsDir = process.env.LOCALAPPDATA === undefined ? undefined : path.join(process.env.LOCALAPPDATA, 'Roblox', 'logs'),
+): Promise<string | undefined> {
+  if (logsDir === undefined) return undefined;
+  const processAt = processBeganAt(record);
+  const found: string[] = [];
+  for (const name of await readdir(logsDir).catch(() => [] as string[])) {
+    // 0.752.612.7521766_20261230T225333Z_Studio_385AB_last.log: the start of that process, in UTC.
+    const began = /_(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z_Studio_.*\.log$/.exec(name);
+    if (began === null) continue;
+    const [year, month, day, hour, minute, second] = began.slice(1).map(Number);
+    const startedAt = Date.UTC(year, month - 1, day, hour, minute, second);
+    if (startedAt < processAt - 1000 || startedAt > processAt + STUDIO_LOG_WITHIN_MS) continue;
+    const log = await readFile(path.join(logsDir, name), 'utf8').catch(() => '');
+    const command = /Command line:\s*([^\r\n]+)/.exec(log)?.[1];
+    if (command !== undefined && plainCommand(command).endsWith(` ${plainCommand(record.args.join(' '))}`)) found.push(log);
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/** `headlessPlaceGone` of a launched Studio, by its own log; nothing when no log proves it. */
+export async function headlessPlaceGoneByLog(
+  record: LoggedLaunch & Pick<ManagedStudioInstance, 'placeId' | 'localPlaceFile'>,
+  logsDir?: string,
+): Promise<HeadlessPlaceGone | undefined> {
+  const log = await launchLog(record, logsDir);
+  return log === undefined ? undefined : headlessPlaceGone(log, { placeId: record.placeId, file: record.localPlaceFile });
+}
+
+/**
+ * The id under which Studio's MCP lists the headless Studio this launch started, from that Studio's own log: the one
+ * tie between a process and a session. Two sessions can show the same file name, or no file. Undefined until the
+ * place is open, and when no single log is this launch's.
+ */
+export async function headlessSessionByLog(record: LoggedLaunch, logsDir?: string): Promise<string | undefined> {
+  const log = await launchLog(record, logsDir);
+  return log === undefined ? undefined : [...log.matchAll(/\] Opened [^\r\n]* in headless session ([\w-]+)/g)].at(-1)?.[1];
+}
+
+/**
+ * Windows refuses to replace a record that another program holds for a moment, such as an antivirus. A launch that failed
+ * on it left its Studio open with no owner (seen live on 2026-12-30).
+ */
+const RECORD_HELD: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RECORD_WRITE_TRIES = 5;
 /** How long a headless Studio gets to exit by itself after it closed its place. */
 const HEADLESS_EXIT_WAIT_MS = 20_000;
 /** How often a wait for a process to end asks whether its id is still in use, which starts no process. */
@@ -1968,6 +2051,7 @@ export class StudioInstanceManager {
     }
     let args: string[];
     try {
+      if (preparedOptions.headless && !vinegar) requireHeadlessStudio(exe);
       args = vinegar
         ? toVinegarLaunchArgs(vinegar, buildStudioLaunchArgs(preparedOptions))
         : await Promise.all(buildStudioLaunchArgs(preparedOptions).map(toStudioLaunchArgAsync));
@@ -2325,8 +2409,13 @@ export class StudioInstanceManager {
     let exitedByItself = false;
     let saved: string | undefined;
     if (isHeadlessLaunch(record) && record.instanceId !== undefined && this.headlessPlaceCloser !== undefined) {
-      saved = await this.headlessPlaceCloser(record.instanceId);
-      exitedByItself = await this.exitedWithin(record, HEADLESS_EXIT_WAIT_MS);
+      const closed = await this.headlessPlaceCloser(record.instanceId, record);
+      if (typeof closed === 'string') {
+        saved = closed;
+        exitedByItself = await this.exitedWithin(record, HEADLESS_EXIT_WAIT_MS);
+      } else if (closed.recoveryFile !== undefined) {
+        saved = `Studio had closed this place by itself and kept its edits in ${closed.recoveryFile}`;
+      }
     }
 
     try {
@@ -2876,7 +2965,14 @@ export class StudioInstanceManager {
   }
 
   private async persist(record: ManagedStudioInstance): Promise<void> {
-    await this.registry.upsert(() => this.toRegistryRecord(record));
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.registry.upsert(() => this.toRegistryRecord(record));
+      } catch (error) {
+        if (attempt === RECORD_WRITE_TRIES || !RECORD_HELD.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        await delay(50 * attempt);
+      }
+    }
   }
 
   private toRegistryRecord(record: ManagedStudioInstance): ManagedInstanceRegistryRecord {

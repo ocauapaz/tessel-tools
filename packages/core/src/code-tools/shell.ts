@@ -118,7 +118,7 @@ export async function runShell(command: string, cwd: string, timeoutSeconds: num
   return {
     code: result.code,
     stdout: shown(streamOf(result.stdout, result.stdoutWhole)),
-    stderr: shown(streamOf(plainStderr(result.stderr), result.stderrWhole?.head.includes('<Objs') ? undefined : result.stderrWhole)),
+    stderr: shown(streamOf(plainStderr(result.stderr), /<Objs|#< CLIXML/.test(result.stderrWhole?.head ?? '') ? undefined : result.stderrWhole)),
     timedOut: result.timedOut,
     seconds: (Date.now() - started) / 1000,
   };

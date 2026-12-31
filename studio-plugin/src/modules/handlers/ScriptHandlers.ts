@@ -638,6 +638,7 @@ function findAndReplaceInScripts(requestData: Record<string, unknown>) {
 	const classFilter = requestData.classFilter as string | undefined;
 	const dryRun = (requestData.dryRun as boolean) ?? false;
 	const maxReplacements = (requestData.maxReplacements as number) ?? 1000;
+	const skipSyntax = dryRun && requestData.__mcp_skip_syntax === true;
 
 	if (!caseSensitive && usePattern) {
 		return { error: "Case-insensitive Lua pattern replacement is not supported. Use caseSensitive: true with usePattern: true, or use literal matching." };
@@ -709,7 +710,7 @@ function findAndReplaceInScripts(requestData: Record<string, unknown>) {
 					totalReplacements += replCount;
 					// Checked on a dry run too, so a replace that would break a
 					// script says so before it is made.
-					const syntax = checkSyntax(newSource);
+					const syntax = skipSyntax ? {} : checkSyntax(newSource);
 					if (syntax.syntaxCheck !== undefined) syntaxUnchecked = true;
 					changes.push({
 						instancePath: getInstancePath(instance),

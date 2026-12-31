@@ -34,6 +34,37 @@ describe('RojoIntegration', () => {
     expect(rojo.hasLinks()).toBe(true);
     expect(rojo.linkFor('place:1')?.projectName).toBe('Foo');
   });
+  test('links a project with no script, and the first script made in a mapped folder is saved to its file', async () => {
+    const root = project({
+      'default.project.json': '{"name":"Empty","tree":{"$className":"DataModel","ServerScriptService":{"$path":"src/server"}}}',
+      'src/server/.gitkeep': '',
+    });
+    roots.push(root);
+    const file = path.join(root, 'src', 'server', 'Main.server.luau');
+    // As Rojo 7.8.1 prints it: null for the scripts of a project that has none, and the services with --include-non-scripts.
+    const run: RojoRunner = async (args) => {
+      if (args[0] === '--version') return 'Rojo 7.8.1';
+      const made = fs.existsSync(file);
+      if (!made && !args.includes('--include-non-scripts')) return 'null\n';
+      return JSON.stringify({ name: 'Empty', className: 'DataModel', filePaths: ['default.project.json'], children: [
+        { name: 'ServerScriptService', className: 'ServerScriptService', ...(made ? { children: [{ name: 'Main', className: 'Script', filePaths: ['src/server/Main.server.luau'] }] } : {}) },
+      ] });
+    };
+    const rojo = new RojoIntegration(deps(run));
+    const summary = await rojo.link('place:1', path.join(root, 'default.project.json'));
+    expect(summary).toMatchObject({ scripts: { file: 0, studio_only: 0, generated: 0, unsupported: 0 }, problems: [] });
+    const link = rojo.linkFor('place:1')!;
+    const resolve = () => rojo.resolve(link, ['ServerScriptService', 'Main'], 'Script', true, { fresh: true });
+    expect(await resolve()).toMatchObject({ persistence: 'studio_only' });
+    const plan = await rojo.planStructure(link, [{
+      parentPath: 'game.ServerScriptService', parentUnique: true, nameTaken: false,
+      node: { name: 'Main', className: 'Script', source: 'print(1)\n' },
+    }], []);
+    if (plan.kind !== 'files') throw new Error(`the first script was not planned as a file: ${JSON.stringify(plan)}`);
+    await rojo.applyStructure(link, plan.change);
+    expect(fs.readFileSync(file, 'utf8')).toBe('print(1)\n');
+    expect(await resolve()).toMatchObject({ persistence: 'file', file });
+  });
   test('a script the project maps from a folder outside its own is refused for edits but is not a problem', async () => {
     const root = project({
       'games/g/default.project.json': '{"name":"G","tree":{"$className":"DataModel"}}',

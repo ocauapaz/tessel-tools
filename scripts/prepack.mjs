@@ -11,8 +11,8 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  rmSync,
 } from 'fs';
+import { rm } from 'fs/promises';
 import { join } from 'path';
 
 const PLUGIN_ASSET_BY_PACKAGE = {
@@ -54,7 +54,8 @@ if (missingLicenseFiles.length > 0) {
   process.exit(1);
 }
 
-rmSync(dest, { recursive: true, force: true });
+// Not rmSync: on Windows, Node 24.11.1's removes nothing, with no error, when the path has a non-ASCII character.
+await rm(dest, { recursive: true, force: true });
 mkdirSync(dest, { recursive: true });
 copyFileSync(source, join(dest, assetName));
 console.log(`Staged studio-plugin/${assetName} for ${packageJson.name}`);

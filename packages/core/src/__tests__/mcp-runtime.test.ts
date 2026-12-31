@@ -195,7 +195,8 @@ describe('MCP v2 tool runtime', () => {
     // properties and target then added 145 to get_project_structure instead of a new tool: 207 calls of
     // two weeks walked a tree in hand-written Luau, about 1,800 characters each, to read what it now answers.
     expect(serialized.length).toBeLessThanOrEqual(53_492);
-    expect(catalog.filter((tool) => tool.outputSchema)).toHaveLength(53);
+    // search_catalog and get_roblox_docs answer in plain text, so they promise no structured result.
+    expect(catalog.filter((tool) => tool.outputSchema)).toHaveLength(52);
     expect(catalog.every((tool) => tool.description.length <= 120)).toBe(true);
     // search_catalog is read-only, so the inspector offers it too.
     expect(inspectorCatalog).toHaveLength(26);

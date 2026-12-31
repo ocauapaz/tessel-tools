@@ -1,5 +1,6 @@
 import { StudioHttpClient } from './studio-client.js';
 import { readModelArchive } from './rbx-archive.js';
+import { keyboardRequest, mouseRequest } from './input-request.js';
 import { zstdDecompress } from '../zstd.js';
 import { BridgeService, connectedNow, MAX_REQUEST_TIMEOUT_MS, RoutingFailure, type PublicPluginInstance } from '../bridge-service.js';
 import {
@@ -15,6 +16,8 @@ import {
 import { createTtlCache } from '../ttl-cache.js';
 import { RobloxCookieClient } from '../roblox-cookie-client.js';
 import {
+  headlessPlaceGoneByLog,
+  headlessSessionByLog,
   isHeadlessLaunch,
   LAUNCH_NOT_CONNECTED,
   parseStudioWorkingDirectory,
@@ -23,6 +26,7 @@ import {
   type ManagedStudioInstance,
   type StudioLaunchSource,
 } from '../studio-instance-manager.js';
+import { StudioTooOldForHeadlessError } from '../studio-version.js';
 import {
   decodeImagePathToRgba,
   decodePngBase64ToRgba,
@@ -337,6 +341,12 @@ function errorMessage(error: unknown): string {
 /** A headless Studio's save and close of its place, both of which Studio answers before the process exits. */
 const HEADLESS_CLOSE_TIMEOUT_MS = 100_000;
 const HEADLESS_SESSION_TIMEOUT_MS = 15_000;
+/** A headless Studio leaves the bridge's list for a few seconds while a playtest starts or stops in it. */
+const HEADLESS_ABSENT_MS = 15_000;
+/** Why a launch whose own Studio never proved itself took no other. */
+const UNPROVEN_HEADLESS_STUDIO =
+  'A headless Studio connected, but its log does not prove that this launch started it, so it was left alone: it may be another chat\'s or another program\'s. ' +
+  'The Studio this launch started was closed. Launch again.';
 /** What a headless Studio's save answered before its place closed: `saved` in the close's answer. */
 const savedByClose = (result: ManagedStudioCloseResult): { saved?: string } =>
   result.status === 'closed' && result.saved !== undefined && result.saved !== '' ? { saved: result.saved } : {};
@@ -1363,7 +1373,26 @@ export class RobloxStudioTools {
     this.openCloudClient = new OpenCloudClient();
     this.cookieClient = new RobloxCookieClient();
     this.instanceManager = new StudioInstanceManager();
-    this.instanceManager.headlessPlaceCloser = async (instanceId) => {
+    this.instanceManager.headlessPlaceCloser = async (instanceId, record) => {
+      // A request for a Studio that is not connected waits its whole time in the queue.
+      for (const until = Date.now() + HEADLESS_ABSENT_MS; !this._hasEditSession(instanceId);) {
+        const gone = await headlessPlaceGoneByLog(record);
+        if (gone !== undefined) return gone;
+        if (Date.now() >= until) {
+          throw new Error(
+            `The headless Studio ${instanceId} (process ${record.nativeProcessId ?? record.spawnPid}) runs but has not been connected for ${HEADLESS_ABSENT_MS / 1000} s, and its log does not say that it closed its place, ` +
+            'so Tessel could not save the place and left the process alone: it may hold edits that are not saved. Close again in a minute; if it is still not connected, tell the user, who can end that process.',
+          );
+        }
+        await this._peersChanged(500);
+      }
+      const opened = await headlessSessionByLog(record);
+      if (opened !== undefined && (await this._headlessSession(instanceId)).studio_id !== opened) {
+        throw new Error(
+          `${instanceId} is now another Studio than the one this launch started (process ${record.nativeProcessId ?? record.spawnPid}), so nothing was saved or closed. ` +
+          'Tell the user, who can close that Studio.',
+        );
+      }
       const answer = await this.client.request('/api/close-headless-place', {}, instanceId, 'edit', HEADLESS_CLOSE_TIMEOUT_MS) as { error?: unknown; saved?: unknown };
       if (typeof answer?.error === 'string') throw new Error(answer.error);
       return typeof answer?.saved === 'string' ? answer.saved : '';
@@ -4629,17 +4658,17 @@ export class RobloxStudioTools {
   }
 
   /**
-   * Whether a connected Edit session is the one this launch started. A headless launch takes only a session
-   * that Studio itself reports as headless: a Studio that ignored `--headless` and opened a window is not it. Nor is
-   * one that opened another file, which the user or another program started meanwhile.
+   * Whether a connected Edit session is the one this launch started. A headless launch takes only the session its own
+   * process's log names: another chat's or program's Studio can connect meanwhile with the same file name, or none
+   * listed (seen live on 2026-12-30), and the close of this launch would then end that Studio.
    */
   private async _launchedSession(record: ManagedStudioInstance, instance: PublicPluginInstance): Promise<boolean> {
-    if (!isHeadlessLaunch(record)) return true;
+    if (!isHeadlessLaunch(record)) return instance.headless !== true;
     try {
-      const answer = await this.client.request('/api/headless-session', {}, instance.instanceId, 'edit', HEADLESS_SESSION_TIMEOUT_MS) as { headless?: unknown; file?: unknown };
-      if (answer?.headless !== true) return false;
-      if (record.source === 'published_place' || record.localPlaceFile === undefined || typeof answer.file !== 'string') return true;
-      return path.basename(record.localPlaceFile).toLowerCase() === path.basename(answer.file).toLowerCase();
+      const opened = await headlessSessionByLog(record);
+      if (opened === undefined) return false;
+      const answer = await this._headlessSession(instance.instanceId);
+      return answer.headless === true && answer.studio_id === opened;
     } catch {
       // A session that does not answer is not proven headless; the launch keeps looking and its timeout reports it.
       return false;
@@ -4661,6 +4690,14 @@ export class RobloxStudioTools {
       forget()
         .catch((error: unknown) => console.warn(`[robloxstudio-mcp] a closed Studio's late peers could not be taken out: ${error instanceof Error ? error.message : String(error)}`));
     }, 500).unref();
+  }
+
+  private async _headlessSession(instanceId: string): Promise<{ headless?: unknown; studio_id?: unknown }> {
+    return (await this.client.request('/api/headless-session', {}, instanceId, 'edit', HEADLESS_SESSION_TIMEOUT_MS) ?? {}) as { headless?: unknown; studio_id?: unknown };
+  }
+
+  private _hasEditSession(instanceId: string): boolean {
+    return this.bridge.getInstances().some((instance) => instance.instanceId === instanceId && instance.role === 'edit');
   }
 
   private _sessionsOf(instanceId: string): ReadonlySet<string> {
@@ -5027,7 +5064,7 @@ export class RobloxStudioTools {
     const timeoutMs = this._optionalPositiveInteger(request.timeout_ms, 'timeout_ms') ?? 120000;
     const beforeKeys = new Set(this.bridge.getPublicInstances().map((instance) => this._publicInstanceKey(instance)));
 
-    const record = await this.instanceManager.launch({
+    const launching = this.instanceManager.launch({
       source: launchSource,
       localPlaceFile,
       placeId,
@@ -5038,6 +5075,13 @@ export class RobloxStudioTools {
       ...(requireProcessIdentity ? { requireProcessIdentity: true } : {}),
       ...(headless ? { headless: true } : {}),
     });
+    let record: ManagedStudioInstance;
+    try {
+      record = await launching;
+    } catch (error) {
+      if (!(error instanceof StudioTooOldForHeadlessError)) throw error;
+      return this._textResult({ error: 'This Studio is too old to run headless.', headless_hint: error.message });
+    }
     started(record);
 
     if (!waitForConnection) {
@@ -5049,6 +5093,8 @@ export class RobloxStudioTools {
 
     const connected = await this._waitForManagedEditConnection(record, beforeKeys, timeoutMs);
     if (!connected) {
+      const unproven = this.bridge.getPublicInstances().some((instance) =>
+        instance.headless === true && instance.role === 'edit' && !beforeKeys.has(this._publicInstanceKey(instance)));
       if (record.state === 'launching') {
         await this.instanceManager.markFailed(record, LAUNCH_NOT_CONNECTED);
       }
@@ -5062,7 +5108,7 @@ export class RobloxStudioTools {
       return this._textResult({
         ...this._managedStatus(record),
         error: record.failureReason ?? LAUNCH_NOT_CONNECTED,
-        ...(headless ? { headless_hint: NOT_HEADLESS_STUDIO } : {}),
+        ...(headless ? { headless_hint: unproven ? UNPROVEN_HEADLESS_STUDIO : NOT_HEADLESS_STUDIO } : {}),
       });
     }
 
@@ -6662,6 +6708,7 @@ export class RobloxStudioTools {
     if (!action) {
       throw new Error('action is required for simulate_mouse_input');
     }
+    ({ action, button } = mouseRequest({ action, button }) as { action: string; button?: string });
     // Default to the running playtest client (where the input pipeline lives)
     // when the caller didn't pick a target; fall back to edit otherwise.
     const { instanceId, clientRole } = this._resolveRuntime(instance_id);
@@ -6677,9 +6724,9 @@ export class RobloxStudioTools {
   }
 
   async simulateKeyboardInput(keyCode?: string, action?: string, duration?: number, text?: string, target?: string, instance_id?: string) {
-    if (!keyCode && text === undefined) {
-      throw new Error('keyCode or text is required for simulate_keyboard_input');
-    }
+    const request = keyboardRequest({ keyCode, action, text });
+    if (!request.ok) throw new Error(request.message);
+    ({ keyCode, action } = request.args as { keyCode?: string; action?: string });
     const { instanceId, clientRole } = this._resolveRuntime(instance_id);
     const response = await this._callSingle('/api/simulate-keyboard-input', {
       keyCode, action, duration, text
@@ -6718,7 +6765,8 @@ export class RobloxStudioTools {
     const link = this._rojoDefaultPending ? await this._ensureRojoLink(instance_id) : this._rojoLinkFor(instance_id);
     if (link && 'error' in link) return this._textResult(link);
     if (link && options?.dryRun !== true) {
-      const preview = await this._callSingle('/api/find-and-replace-in-scripts', { ...requestPayload, dryRun: true }, undefined, instance_id);
+      // Only the paths are read here, and the replace below checks the syntax of what it writes.
+      const preview = await this._callSingle('/api/find-and-replace-in-scripts', { ...requestPayload, dryRun: true, __mcp_skip_syntax: true }, undefined, instance_id);
       const owned: string[] = [];
       try {
         for (const change of (preview?.changes ?? []) as { instancePath?: string; replacements?: number }[]) {

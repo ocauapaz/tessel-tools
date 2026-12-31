@@ -745,7 +745,7 @@ export class NativeStudioTransport {
       if (endpoint === '/api/start-playtest' && data.mode === 'play') return this.startPlay(client, session, studio, data);
       if (endpoint === '/api/stop-playtest') return this.stopPlay(client, session, studio);
       if (endpoint === '/api/headless-session') {
-        return { success: true, headless: studio?.state.headless === true, ...(studio?.file === undefined ? {} : { file: studio.file }) };
+        return { success: true, headless: studio?.state.headless === true, studio_id: session.studioId, ...(studio?.file === undefined ? {} : { file: studio.file }) };
       }
       if (endpoint === '/api/close-headless-place') return this.closeHeadlessPlace(client, session, studio);
       if (studio !== undefined && !studio.state.dataModels.includes('Edit')) return { error: EDIT_UNREACHABLE };
